@@ -199,9 +199,27 @@ type WindowState = PrompterUiState & {
 	} | null;
 };
 
+/** What a closed prompter reports. Also the state with no prompter at all (`<app> mcp`). */
+function closedUiState(): PrompterUiState {
+	const prompter = currentSettings().prompter;
+	return {
+		open: false,
+		playing: false,
+		mode: prompter.mode,
+		position: prompter.position,
+		projectDir: null,
+		stageName: "",
+		stageIndex: 0,
+		stageCount: 0,
+		lineIndex: 0,
+		lineCount: 0,
+		status: "",
+	};
+}
+
 function windowState(): WindowState {
 	return {
-		...(controller as PrompterController).uiState,
+		...(controller?.uiState ?? closedUiState()),
 		message,
 		micName,
 		micDevices,
@@ -264,6 +282,9 @@ function pinSettingsWindow(target: BrowserWindow): void {
 }
 
 function publish(): void {
+	// `<app> mcp` registers the IPC handlers without the teleprompter: they still report the camera
+	// and the recording here, but there is no prompter and no window to tell.
+	if (!controller) return;
 	const target = getSettingsWindow();
 	if (target && !target.isDestroyed()) {
 		pinSettingsWindow(target);
