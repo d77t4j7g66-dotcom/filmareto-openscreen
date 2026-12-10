@@ -115,20 +115,48 @@ pub(crate) unsafe fn advance_decoder_to(
     loop {
         let next = decoder.peek_next_time_sec()?;
         match frame_step(next, timeline_offset_sec, target_source_time) {
-            FrameStep::Hold => return Ok(true),
+            FrameStep::Hold => {
+                hand_out(decoder)?;
+                return Ok(true);
+            }
             // La frame adoptée devient la frame courante : si la présentation n'a rien
             // produit, la boucle n'a plus d'invariant (elle tournerait sur une frame
             // nulle jusqu'à l'EOF) — on rend la main comme le faisait le garde d'entrée.
             FrameStep::Commit => {
-                if decoder.commit_peek()?.is_null() {
+                if !adopt(decoder)? {
+                    hand_out(decoder)?;
                     return Ok(false);
                 }
             }
             FrameStep::CommitAndStop => {
-                return Ok(!decoder.commit_peek()?.is_null());
+                let adopted = adopt(decoder)?;
+                hand_out(decoder)?;
+                return Ok(adopted);
             }
         }
     }
+}
+
+/// Adopts the peeked frame as the current one. On macOS without turning it: of the frames a
+/// walk adopts in one go (a speed region, a catch-up) only the last is shown, and only that one
+/// is turned upright, by `hand_out`.
+#[cfg(target_os = "macos")]
+unsafe fn adopt(decoder: &mut Decoder) -> Result<bool> {
+    decoder.commit_peek_deferred()
+}
+#[cfg(not(target_os = "macos"))]
+unsafe fn adopt(decoder: &mut Decoder) -> Result<bool> {
+    Ok(!decoder.commit_peek()?.is_null())
+}
+
+/// The walk stops on the current frame: on macOS, turn it if it is still waiting for its turn.
+#[cfg(target_os = "macos")]
+unsafe fn hand_out(decoder: &mut Decoder) -> Result<()> {
+    decoder.finish_turn().map(|_| ())
+}
+#[cfg(not(target_os = "macos"))]
+unsafe fn hand_out(_decoder: &mut Decoder) -> Result<()> {
+    Ok(())
 }
 
 /// The format-agnostic half of a multiclip export: clip iteration, decoder
@@ -387,6 +415,29 @@ unsafe fn walk_timeline(
         );
         if clip_scene.is_some() {
             comp.set_scene(clip_scene);
+        }
+
+        // The user's turn of this clip's files, from the scene's clip list (rotation travels only
+        // there), set before the seek so every frame of the clip leaves the decoder upright. The
+        // decoders are shared by path across clips, hence set per clip. macOS only: the other
+        // decoders do not turn frames yet.
+        #[cfg(target_os = "macos")]
+        {
+            // A clip the scene does not list has no turn: the shared decoder must not keep the
+            // previous clip's.
+            let (screen_turns, webcam_turns) = scene
+                .as_ref()
+                .and_then(|s| s.clips.get(clip_index))
+                .map_or((0, 0), |c| (c.screen_rotation, c.webcam_rotation));
+            sdec.set_user_rotation(screen_turns)?;
+            if has_camera {
+                wdec.set_user_rotation(webcam_turns)?;
+            }
+            // Without a camera, `wdec` is a second decoder of the screen file, advanced with it
+            // and never drawn: cancel its container turn, or a tagged clip pays two passes a frame.
+            if !has_camera {
+                wdec.set_user_rotation((360 - wdec.container_rotation_turns()) % 360)?;
+            }
         }
 
         // un seul seek keyframe, puis chaque décodeur avance selon son propre pts jusqu'aux

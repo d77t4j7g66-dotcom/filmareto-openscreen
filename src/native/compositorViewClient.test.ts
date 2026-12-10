@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NativeBridgeRequestError } from "./client";
-import { cancelExportNative, exportGifNative, exportMultiNative } from "./compositorViewClient";
+import {
+	cancelExportNative,
+	exportGifNative,
+	exportMultiNative,
+	queryFontsInstalled,
+} from "./compositorViewClient";
 import type { NativeBridgeRequest } from "./contracts";
 
 afterEach(() => vi.unstubAllGlobals());
@@ -57,5 +62,66 @@ describe("export bridge client", () => {
 			expect(error).toBeInstanceOf(NativeBridgeRequestError);
 			expect(error).toMatchObject({ code: "CANCELLED", message: "Export cancelled." });
 		}
+	});
+});
+
+describe("queryFontsInstalled", () => {
+	const answering = (response: unknown) => {
+		const invoke = vi.fn(async (_request: NativeBridgeRequest) => response);
+		vi.stubGlobal("window", { electronAPI: { invokeNativeBridge: invoke } });
+		return invoke;
+	};
+
+	it("asks the compositor domain and returns what the machine says", async () => {
+		const invoke = answering({
+			ok: true,
+			data: { installed: { "CF Asty Std Black": false, Inter: true } },
+		});
+		expect(await queryFontsInstalled(["CF Asty Std Black", "Inter"])).toEqual({
+			"CF Asty Std Black": false,
+			Inter: true,
+		});
+		expect(invoke.mock.calls[0]?.[0]).toEqual(
+			expect.objectContaining({
+				domain: "compositor",
+				action: "fontsInstalled",
+				payload: { names: ["CF Asty Std Black", "Inter"] },
+			}),
+		);
+	});
+
+	it("answers every name true when the bridge fails", async () => {
+		answering({
+			ok: false,
+			error: { code: "INTERNAL", message: "boom", retryable: false },
+		});
+		expect(await queryFontsInstalled(["A", "B"])).toEqual({ A: true, B: true });
+	});
+
+	it("answers every name true when there is no bridge", async () => {
+		vi.stubGlobal("window", {});
+		expect(await queryFontsInstalled(["A"])).toEqual({ A: true });
+	});
+
+	it("answers every name true when the bridge says nothing (a browser tab)", async () => {
+		answering({ ok: true, data: null });
+		expect(await queryFontsInstalled(["A"])).toEqual({ A: true });
+	});
+
+	it("answers every name true when the answer carries no list", async () => {
+		answering({ ok: true, data: {} });
+		expect(await queryFontsInstalled(["A"])).toEqual({ A: true });
+		answering({ ok: true, data: { installed: null } });
+		expect(await queryFontsInstalled(["toString"])).toEqual({ toString: true });
+	});
+
+	it("reads only a plain false as missing, and answers a name the machine skipped with true", async () => {
+		answering({ ok: true, data: { installed: { A: false, B: "no", C: 0 } } });
+		expect(await queryFontsInstalled(["A", "B", "C", "D"])).toEqual({
+			A: false,
+			B: true,
+			C: true,
+			D: true,
+		});
 	});
 });

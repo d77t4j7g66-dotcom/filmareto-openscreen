@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toastText } from "@/i18n/toastText";
+import { withTranscript } from "../document/transcript";
 import type { AxcutDocument, AxcutTranscript } from "../schema";
 import { answerMcpHostRequest } from "./mcpDocumentHost";
 import { useProjectStore } from "./projectStore";
@@ -18,6 +19,7 @@ const toastMocks = vi.hoisted(() => ({
 	success: vi.fn(),
 	error: vi.fn(),
 	info: vi.fn(),
+	warning: vi.fn(),
 }));
 
 vi.mock("@/native/client", () => ({
@@ -30,7 +32,12 @@ vi.mock("../document/transcribe", async (importOriginal) => {
 });
 
 vi.mock("sonner", () => ({
-	toast: { success: toastMocks.success, error: toastMocks.error, info: toastMocks.info },
+	toast: {
+		success: toastMocks.success,
+		error: toastMocks.error,
+		info: toastMocks.info,
+		warning: toastMocks.warning,
+	},
 }));
 
 function asset(id: string, extra: Record<string, unknown> = {}) {
@@ -118,6 +125,7 @@ describe("useTranscriptionStore", () => {
 		toastMocks.success.mockReset();
 		toastMocks.error.mockReset();
 		toastMocks.info.mockReset();
+		toastMocks.warning.mockReset();
 		// biome-ignore lint/suspicious/noExplicitAny: test-only stub of the preload bridge
 		(window as any).electronAPI = { stt: { transcribe: vi.fn() } };
 	});
@@ -515,6 +523,51 @@ describe("useTranscriptionStore", () => {
 				assetId: "asset_1",
 			}),
 		).resolves.toEqual({ status: "unavailable" });
+	});
+
+	describe("a new transcription over an edited one", () => {
+		/** What the user had made of the asset: its one word hidden from the captions. */
+		function editedTranscript(): AxcutTranscript {
+			const base = transcriptFor("asset_1");
+			return {
+				...base,
+				words: base.words.map((w) => ({ ...w, caption: { hidden: true as const } })),
+			};
+		}
+
+		function movedTranscript(): AxcutTranscript {
+			const base = transcriptFor("asset_1");
+			return {
+				...base,
+				segments: base.segments.map((s) => ({ ...s, startSec: 10, endSec: 11 })),
+				words: base.words.map((w) => ({ ...w, startSec: 10, endSec: 11 })),
+			};
+		}
+
+		it("warns, with the count, when an edit has no word left to land on", async () => {
+			loadDocument(withTranscript(makeDoc(["asset_1"]), editedTranscript()));
+			transcribeMocks.transcribeAsset.mockResolvedValue(movedTranscript());
+
+			await useTranscriptionStore.getState().request("asset_1");
+			await whenTranscriptionIdle();
+
+			expect(toastMocks.warning).toHaveBeenCalledTimes(1);
+			expect(toastMocks.warning).toHaveBeenCalledWith(
+				"1 caption edit could not be kept after transcribing again",
+			);
+		});
+
+		it("says nothing when every edit found its word", async () => {
+			loadDocument(withTranscript(makeDoc(["asset_1"]), editedTranscript()));
+			transcribeMocks.transcribeAsset.mockResolvedValue(transcriptFor("asset_1"));
+
+			await useTranscriptionStore.getState().request("asset_1");
+			await whenTranscriptionIdle();
+
+			expect(toastMocks.warning).not.toHaveBeenCalled();
+			const stored = useProjectStore.getState().document?.transcripts[0];
+			expect(stored?.words[0].caption).toEqual({ hidden: true });
+		});
 	});
 
 	it("still honours a manual request without the auto pass", async () => {

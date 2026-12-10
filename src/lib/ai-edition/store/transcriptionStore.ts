@@ -25,9 +25,9 @@
 import { useEffect, useMemo } from "react";
 import { toast } from "sonner";
 import { create } from "zustand";
-import { toastText as translateToast } from "@/i18n/toastText";
+import { toastCountText, toastText as translateToast } from "@/i18n/toastText";
 import { transcribeAsset } from "../document/transcribe";
-import { applyTranscriptionResult } from "../document/transcript";
+import { applyTranscriptionResult, notKeptCount } from "../document/transcript";
 import type { AxcutDocument } from "../schema";
 import {
 	type AssetTranscriptionView,
@@ -417,16 +417,15 @@ async function runJob(assetId: string, job: TranscriptionJob): Promise<void> {
 			dropJob(assetId, runId);
 			return;
 		}
-		// A run REPLACES the asset's transcript, so any word the user had corrected by
-		// hand would go with it. Carry those corrections onto the new words first —
-		// strictly, so nothing is invented (see `carryOverWordEdits`). What could not be
-		// carried is lost; telling the user so is the UI's job, and there is no surface
-		// for it yet. The same save clears the verdict remembered on the asset.
+		// A run REPLACES the asset's transcript, so the words the user had corrected, and
+		// the caption edits they had made on them, would go with it. Carry those onto the
+		// new words first, matched by time (see `carryOverWordEdits`). What found no word
+		// to land on is lost, so say how many. The same save clears the verdict remembered
+		// on the asset.
 		const landed = applyTranscriptionResult(current, transcript);
-		if (landed.dropped > 0) {
-			console.warn(
-				`[transcription] ${landed.dropped} word correction(s) on asset ${assetId} could not be carried over to the new transcript.`,
-			);
+		const notKept = notKeptCount(landed);
+		if (notKept > 0) {
+			toast.warning(toastCountText("editor", "mediaStage.editsNotCarried", notKept));
 		}
 		// `history: false`: a transcript landing from a background job is not an edit
 		// the user made, and making it the target of the next Ctrl+Z would both surprise

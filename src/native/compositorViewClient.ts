@@ -23,6 +23,7 @@ import type {
 	CompositorSharedFrameReceipt,
 	CompositorViewRect,
 	CompositorViewResult,
+	FontsInstalledResult,
 	SegmentationSupport,
 	SegmentationSupportResult,
 } from "./contracts";
@@ -59,6 +60,44 @@ export async function probeSegmentationSupport(): Promise<SegmentationSupport> {
 	} catch {
 		return "none";
 	}
+}
+
+/** Which of `names` the compositor can draw on this machine: `{ [name]: installed }`, one entry
+ *  per name.
+ *  Only the first 20 names are asked about; the others read `true`, like every name the machine
+ *  cannot answer.
+ *
+ *  Fails open, the opposite of `probeSegmentationSupport`: any error, no bridge, no addon, or an
+ *  answer that is not `false` reads `true`. A broken probe must never claim a font is missing,
+ *  because the pane would then tell the user the font of their look is gone.
+ *
+ *  "Installed" means drawable: a family the app ships is always `true`, a font the Mac has is
+ *  `true`, and on Windows and Linux (no OS to ask; a look's text carries a fallback, which is
+ *  drawn for a family that does not ship) any other name is `false`. A browser tab answers
+ *  `true` for every name. Ask through `useInstalledFonts`. */
+export async function queryFontsInstalled(names: string[]): Promise<Record<string, boolean>> {
+	let installed: Record<string, unknown> = {};
+	try {
+		const result = await requireNativeBridgeData<FontsInstalledResult>({
+			domain: "compositor",
+			action: "fontsInstalled",
+			payload: { names },
+		});
+		// A bridge that answers `data: null` (an older shim): the read throws and lands below.
+		const answer: unknown = result.installed;
+		if (typeof answer === "object" && answer !== null) {
+			installed = answer as Record<string, unknown>;
+		}
+	} catch {
+		// No bridge, a failed request, no answer: every name reads true below.
+	}
+	// Own properties only, so a name like "toString" is never read off the prototype.
+	const missing = new Set(
+		Object.entries(installed)
+			.filter(([, answer]) => answer === false)
+			.map(([name]) => name),
+	);
+	return Object.fromEntries(names.map((name): [string, boolean] => [name, !missing.has(name)]));
 }
 
 /** An effect's code checked by this machine's compositor, as the agent tools check it: the

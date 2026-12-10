@@ -173,6 +173,145 @@ int main() {
         720,
         30);
 
+    // A camera held upright (a gimbal such as the DJI Pocket 4P) delivers 1080x1920. The target
+    // is always a landscape box; a portrait mode is judged like its landscape twin, long side
+    // against long side and short side against short side.
+    for (const int height : {1080, 1440, 2160}) {
+        const std::string label = "portrait camera on " + std::to_string(height) + "p";
+        expectFormat(
+            label + " takes 1080x1920",
+            chooseWebcamFormat({{720, 1280, 30}, {1080, 1920, 30}}, height * 16 / 9, height, 30),
+            1080,
+            1920,
+            30);
+    }
+
+    // For a portrait camera the target has no orientation of its own: a portrait target reads
+    // like a landscape one. A camera that also has a landscape mode fitting as listed is judged as
+    // listed (the rule before portrait cameras); the app's target is always landscape.
+    {
+        const std::vector<WebcamFormat> modes = {{720, 1280, 30}, {1080, 1920, 30}, {2160, 3840, 30}};
+        const WebcamFormat landscape = chooseWebcamFormat(modes, 1920, 1080, 30);
+        const WebcamFormat portrait = chooseWebcamFormat(modes, 1080, 1920, 30);
+        expectFormat("a portrait target reads like a landscape one", portrait, landscape.width, landscape.height, 30);
+        expectFormat("a portrait camera's 1080x1920 at a landscape target", landscape, 1080, 1920, 30);
+    }
+
+    // A camera with a landscape mode that fits as listed keeps the mode it had before portrait
+    // cameras, even beside a larger portrait mode or one at a better frame rate.
+    expectFormat(
+        "720p kept over a portrait 4K at 2160p",
+        chooseWebcamFormat({{1280, 720, 30}, {2160, 3840, 30}}, 3840, 2160, 30),
+        1280,
+        720,
+        30);
+    expectFormat(
+        "720p kept over a portrait 1440x2560 at 1440p",
+        chooseWebcamFormat({{1280, 720, 30}, {1440, 2560, 30}}, 2560, 1440, 30),
+        1280,
+        720,
+        30);
+    expectFormat(
+        "1440x1080 kept over a portrait 1080x1920 at 1080p",
+        chooseWebcamFormat({{1440, 1080, 30}, {1080, 1920, 30}}, 1920, 1080, 30),
+        1440,
+        1080,
+        30);
+    expectFormat(
+        "1920x1080 at 15 kept over a portrait 1080x1920 at 30 at 1080p",
+        chooseWebcamFormat({{1080, 1920, 30}, {1920, 1080, 15}}, 1920, 1080, 30),
+        1920,
+        1080,
+        15);
+
+    expectFormat(
+        "a portrait 4K mode is taken at the 4K target",
+        chooseWebcamFormat({{1080, 1920, 30}, {2160, 3840, 30}}, 3840, 2160, 30),
+        2160,
+        3840,
+        30);
+
+    expectFormat(
+        "a portrait 4K-only camera is driven at the 4K target",
+        chooseWebcamFormat({{2160, 3840, 30}}, 3840, 2160, 30),
+        2160,
+        3840,
+        30);
+
+    expectFormat(
+        "a portrait 4K mode is out at 1080p while a smaller portrait mode fits",
+        chooseWebcamFormat({{2160, 3840, 30}, {720, 1280, 30}, {1080, 1920, 30}}, 1920, 1080, 30),
+        1080,
+        1920,
+        30);
+
+    // A camera listing a mode and its turned twin (1920x1080 and 1080x1920) ties on pixels once the
+    // portrait one fits. The landscape one is taken wherever only it fitted before portrait
+    // cameras (1080p, 1440p), whatever order the camera lists them in; where both fitted (2160p)
+    // the camera's own order still decides. That is the pick a landscape camera had before.
+    {
+        const WebcamFormat landscape{1920, 1080, 30, false};
+        const WebcamFormat portrait{1080, 1920, 30, false};
+        for (const int height : {1080, 1440}) {
+            const std::string label = "turned twins on " + std::to_string(height) + "p";
+            expectFormat(label + ", landscape first", chooseWebcamFormat({landscape, portrait}, height * 16 / 9, height, 30), 1920, 1080, 30);
+            expectFormat(label + ", portrait first", chooseWebcamFormat({portrait, landscape}, height * 16 / 9, height, 30), 1920, 1080, 30);
+        }
+        expectFormat("turned twins on 2160p, landscape first", chooseWebcamFormat({landscape, portrait}, 3840, 2160, 30), 1920, 1080, 30);
+        expectFormat("turned twins on 2160p, portrait first", chooseWebcamFormat({portrait, landscape}, 3840, 2160, 30), 1080, 1920, 30);
+
+        // 1440x2560 is too tall for even the 4K target as listed, so 2560x1440 is kept at both.
+        const WebcamFormat landscape1440{2560, 1440, 30, false};
+        const WebcamFormat portrait1440{1440, 2560, 30, false};
+        for (const int height : {1440, 2160}) {
+            const std::string label = "1440p twins on " + std::to_string(height) + "p";
+            expectFormat(label + ", portrait first", chooseWebcamFormat({portrait1440, landscape1440}, height * 16 / 9, height, 30), 2560, 1440, 30);
+        }
+
+        // Fitting as listed comes before "uncompressed" and the frame-rate tie-break, which never
+        // saw the portrait twin at 1080p before.
+        const WebcamFormat landscapeMjpeg{1920, 1080, 30, true};
+        expectCompressed(
+            "an MJPEG landscape mode keeps its place over an uncompressed portrait twin at 1080p",
+            chooseWebcamFormat({portrait, landscapeMjpeg}, 1920, 1080, 30),
+            true);
+        expectFormat(
+            "both fitted at 2160p before: the uncompressed one still wins there",
+            chooseWebcamFormat({landscapeMjpeg, portrait}, 3840, 2160, 30),
+            1080,
+            1920,
+            30);
+        expectFormat(
+            "a 1080p60 landscape mode keeps its place over a 30 fps portrait twin at 1080p",
+            chooseWebcamFormat({portrait, {1920, 1080, 60, false}}, 1920, 1080, 30),
+            1920,
+            1080,
+            60);
+    }
+
+    // A portrait-only camera is still driven at its best mode at every target.
+    for (const int height : {1080, 1440, 2160}) {
+        const std::string label = "portrait-only camera on " + std::to_string(height) + "p";
+        expectFormat(label, chooseWebcamFormat({{1080, 1920, 30}, {720, 1280, 30}}, height * 16 / 9, height, 30), 1080, 1920, 30);
+    }
+
+    // 800x2560 is the portrait twin of the ultrawide 2560x800: too long for 1080p.
+    expectFormat(
+        "rejects an overlong portrait dimension even when pixel count fits",
+        chooseWebcamFormat({{800, 2560, 30}, {720, 1280, 30}}, 1920, 1080, 30),
+        720,
+        1280,
+        30);
+
+    // 1080x1920 does not fit a 1280x720 target (its long side is 1920 > 1280), so, like any
+    // oversized mode, the smallest of the lot is scaled down from.
+    expectFormat(
+        "portrait modes above the target: scale down from the smallest",
+        chooseWebcamFormat({{2160, 3840, 30}, {1440, 2560, 30}, {1080, 1920, 30}}, 1280, 720, 30),
+        1080,
+        1920,
+        30);
+
     // Only modes above the target: scale down from the cheapest of them.
     expectFormat(
         "oversized-only camera takes the smallest mode",

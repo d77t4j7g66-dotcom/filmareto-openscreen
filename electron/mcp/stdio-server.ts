@@ -32,6 +32,7 @@ export async function serveMcpOverStdio(options: {
 	runners: MediaToolDeps["runners"];
 	openVideo: MediaToolDeps["openVideo"];
 	renderFrames?: MediaToolDeps["renderFrames"];
+	graphics?: MediaToolDeps["graphics"];
 	/** The client went away: nothing is left to serve. */
 	onClose(): void;
 }): Promise<void> {
@@ -54,6 +55,7 @@ export async function serveMcpOverStdio(options: {
 		documents: options.documents,
 		openVideo: options.openVideo,
 		renderFrames: options.renderFrames,
+		graphics: options.graphics,
 		readCursor: options.readCursorTelemetry,
 		runTool,
 	});

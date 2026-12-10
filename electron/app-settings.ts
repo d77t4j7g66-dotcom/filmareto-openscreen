@@ -6,8 +6,17 @@ import {
 	type WebcamQualityId,
 	webcamQualityFrom,
 } from "../src/hooks/webcamCaptureTarget";
+import {
+	camRotationOf,
+	camRotationsFrom,
+	type QuarterTurns,
+	quarterTurnsFrom,
+	withCamRotation,
+} from "../src/lib/camRotation";
 import type { CursorCaptureMode } from "../src/lib/recordingSession";
 import { renameSyncWithFallback } from "./atomic-rename";
+import type { WhisperSize } from "./stt/modelManager";
+import { stripCameraSuffix } from "./teleprompter/shared/camera";
 
 export interface RecordingPreferences {
 	micEnabled: boolean;
@@ -18,6 +27,13 @@ export interface RecordingPreferences {
 	camDeviceName: string | null;
 	/** Capture resolution for the camera. See WEBCAM_QUALITY_PRESETS. */
 	camQuality: WebcamQualityId;
+	/**
+	 * The turn the chosen camera needs to be upright (a camera on its side delivers a sideways
+	 * picture), in clockwise quarter turns. It belongs to ONE camera: the file keeps a turn per
+	 * camera name (`camRotations`), and this is the one for `camDeviceName`, so choosing another
+	 * camera shows that camera's turn and choosing this one again brings its own back.
+	 */
+	camRotation: QuarterTurns;
 	systemAudioEnabled: boolean;
 	cursorCaptureMode: CursorCaptureMode;
 	/** Display captures on macOS and Windows. Opt-in: on Windows the icons also leave the real desktop while recording. */
@@ -47,6 +63,7 @@ export const DEFAULT_RECORDING_PREFERENCES: RecordingPreferences = {
 	camDeviceId: null,
 	camDeviceName: null,
 	camQuality: DEFAULT_WEBCAM_QUALITY,
+	camRotation: 0,
 	systemAudioEnabled: false,
 	cursorCaptureMode: "editable-overlay",
 	hideDesktopIcons: false,
@@ -75,12 +92,21 @@ export const DEFAULT_STAR_PROMPT: StarPromptPreferences = {
 	dismissed: false,
 };
 
+/**
+ * Which Whisper model transcribes: `small` is the default, `medium` hears Greek much better and is
+ * a 540 MB download. One app-wide choice (not per project, not a recording preference), read in the
+ * main process each time a transcription starts.
+ */
+export const DEFAULT_TRANSCRIPTION_MODEL: WhisperSize = "small";
+
 export interface AppSettingsSnapshot {
 	recording: RecordingPreferences;
 	lastSource: RecordingSourceDescriptor | null;
 	starPrompt: StarPromptPreferences;
 	/** Shows "Export for Resolve" in the menus. Off by default. */
 	resolveExportEnabled: boolean;
+	/** The Whisper model the next transcription loads. Absent from older files: reads as `small`. */
+	transcriptionModel: WhisperSize;
 }
 
 type RawSettings = Record<string, unknown>;
@@ -113,6 +139,13 @@ const bool = (value: unknown, fallback: boolean) => (typeof value === "boolean" 
 const nullableString = (value: unknown, fallback: string | null) =>
 	value === null || typeof value === "string" ? value : fallback;
 
+/**
+ * The key a camera's turn is kept under: its name without Chromium's `(vid:pid)` suffix, so the
+ * label the renderer lists and the name the native helper reports are the same camera.
+ */
+const rotationKey = (deviceName: string | null) =>
+	deviceName === null ? null : stripCameraSuffix(deviceName);
+
 function parseRecording(raw: RawSettings): RecordingPreferences {
 	return {
 		micEnabled: bool(raw.micEnabled, DEFAULT_RECORDING_PREFERENCES.micEnabled),
@@ -124,6 +157,11 @@ function parseRecording(raw: RawSettings): RecordingPreferences {
 		// Unset in every settings file written before the camera had a quality
 		// setting, and `webcamQualityFrom` answers those with the default.
 		camQuality: webcamQualityFrom(raw.camQuality),
+		// Absent from every file written before a camera could be turned: not turned.
+		camRotation: camRotationOf(
+			camRotationsFrom(raw.camRotations),
+			rotationKey(nullableString(raw.camDeviceName, null)),
+		),
 		systemAudioEnabled: bool(
 			raw.systemAudioEnabled,
 			DEFAULT_RECORDING_PREFERENCES.systemAudioEnabled,
@@ -143,6 +181,12 @@ function parseRecording(raw: RawSettings): RecordingPreferences {
 				: DEFAULT_RECORDING_PREFERENCES.micGainDb,
 		autoZoomEnabled: bool(raw.autoZoomEnabled, DEFAULT_RECORDING_PREFERENCES.autoZoomEnabled),
 	};
+}
+
+/** A key from before the choice existed, a hand-edited value or a size this build does not know
+ *  all read as the default: the model that has always been there, already on disk. */
+function parseTranscriptionModel(value: unknown): WhisperSize {
+	return value === "small" || value === "medium" ? value : DEFAULT_TRANSCRIPTION_MODEL;
 }
 
 function parseSource(value: unknown): RecordingSourceDescriptor | null {
@@ -205,6 +249,9 @@ function validateRecordingPatch(patch: Partial<RecordingPreferences>): void {
 		if (key === "camQuality" && !WEBCAM_QUALITY_IDS.includes(value as WebcamQualityId)) {
 			throw new TypeError("camQuality is invalid");
 		}
+		if (key === "camRotation" && quarterTurnsFrom(value) !== value) {
+			throw new TypeError("camRotation is invalid");
+		}
 	}
 }
 
@@ -218,7 +265,18 @@ export class AppSettingsStore {
 			lastSource: parseSource(raw.lastSource),
 			starPrompt: parseStarPrompt(raw.starPrompt),
 			resolveExportEnabled: raw.resolveExportEnabled === true,
+			transcriptionModel: parseTranscriptionModel(raw.transcriptionModel),
 		};
+	}
+
+	/** Rejected rather than coerced, like the recording preferences: a bad write is an error at its
+	 *  source, not a size that silently is not the one asked for. */
+	setTranscriptionModel(size: WhisperSize): AppSettingsSnapshot {
+		if (size !== "small" && size !== "medium") {
+			throw new TypeError("transcriptionModel must be small or medium");
+		}
+		atomicWrite(this.userData, { ...readRaw(this.userData), transcriptionModel: size });
+		return this.getSnapshot();
 	}
 
 	setResolveExportEnabled(enabled: boolean): AppSettingsSnapshot {
@@ -230,11 +288,18 @@ export class AppSettingsStore {
 	setRecordingPreferences(patch: Partial<RecordingPreferences>): AppSettingsSnapshot {
 		validateRecordingPatch(patch);
 		const raw = readRaw(this.userData);
-		const current = parseRecording(raw);
-		const next = Object.fromEntries(
+		const { camRotation: _resolved, ...current } = parseRecording(raw);
+		const { camRotation, ...next } = Object.fromEntries(
 			Object.entries(patch).filter(([, value]) => value !== undefined),
 		) as Partial<RecordingPreferences>;
-		atomicWrite(this.userData, { ...raw, ...current, ...next });
+		// The turn is stored per camera, under the camera the patch leaves chosen: a patch that
+		// names a camera and a turn together turns THAT camera, whichever order the keys are in.
+		let camRotations = camRotationsFrom(raw.camRotations);
+		if (camRotation !== undefined) {
+			const chosen = "camDeviceName" in next ? (next.camDeviceName ?? null) : current.camDeviceName;
+			camRotations = withCamRotation(camRotations, rotationKey(chosen), camRotation);
+		}
+		atomicWrite(this.userData, { ...raw, ...current, ...next, camRotations });
 		return this.getSnapshot();
 	}
 

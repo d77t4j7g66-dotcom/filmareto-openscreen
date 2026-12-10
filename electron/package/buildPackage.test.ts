@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { builtInLook } from "../../src/lib/ai-edition/looks/catalog";
 import {
 	type AxcutDocument,
 	createEmptyDocument,
@@ -80,6 +81,48 @@ async function walk(dir: string): Promise<string[]> {
 	return names;
 }
 
+const emphasisTranscript = {
+	assetId: "a1",
+	language: "en",
+	segments: [
+		{
+			id: "s1",
+			kind: "speech",
+			startSec: 0,
+			endSec: 1.2,
+			text: "We got 10 clients today",
+			wordIds: ["w1", "w2", "w3", "w4", "w5"],
+		},
+	],
+	words: ["We", "got", "10", "clients", "today"].map((text, i) => ({
+		id: `w${i + 1}`,
+		segmentId: "s1",
+		startSec: i * 0.25,
+		endSec: (i + 1) * 0.25,
+		text,
+	})),
+	emphasis: [
+		{ id: "e1", fromWordId: "w3", toWordId: "w4", kind: "counter", suggested: false },
+		{ id: "e2", fromWordId: "w5", toWordId: "w5", kind: "serif-word", suggested: true },
+	],
+};
+
+const PIXEL =
+	"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+const graphicsTranscript = {
+	...emphasisTranscript,
+	graphics: [
+		{ id: "g1", fromWordId: "w1", toWordId: "w2", kind: "pill", fields: { text: "Hi" } },
+		{
+			id: "g2",
+			fromWordId: "w3",
+			toWordId: "w4",
+			kind: "title",
+			fields: { text: "Big", image: PIXEL },
+		},
+	],
+};
+
 describe("buildEditorPackage", () => {
 	it("writes the folder, project, manifest, media and a zip", async () => {
 		const res = await buildEditorPackage(input(doc()));
@@ -108,6 +151,30 @@ describe("buildEditorPackage", () => {
 		);
 		expect(parsed.assets[0].originalPath).toBe("media/rec.mp4");
 		expect(parsed.assets[0].cameraTrack?.sourcePath).toBe("media/rec-webcam.webm");
+	});
+
+	it("keeps the emphasis entries of a transcript, kept and suggested, in the project", async () => {
+		const res = await buildEditorPackage(input(doc({ transcripts: [emphasisTranscript] })));
+		if (!res.ok) throw new Error("expected ok");
+		const parsed = parseDocumentFile(
+			JSON.parse(await fs.readFile(path.join(res.folderPath, "project.openscreen"), "utf8")),
+		);
+		expect(parsed.transcripts[0].emphasis).toEqual(emphasisTranscript.emphasis);
+	});
+
+	it("keeps the speech graphics of a transcript, and the look, in the project", async () => {
+		const look = builtInLook("filmareto");
+		if (!look) throw new Error("the Filmareto look is missing from the catalog");
+		const base = doc();
+		const res = await buildEditorPackage(
+			input(doc({ project: { ...base.project, look }, transcripts: [graphicsTranscript] })),
+		);
+		if (!res.ok) throw new Error("expected ok");
+		const parsed = parseDocumentFile(
+			JSON.parse(await fs.readFile(path.join(res.folderPath, "project.openscreen"), "utf8")),
+		);
+		expect(parsed.transcripts[0].graphics).toEqual(graphicsTranscript.graphics);
+		expect(parsed.project.look).toEqual(look);
 	});
 
 	it("lists every copied file with its size in the manifest", async () => {

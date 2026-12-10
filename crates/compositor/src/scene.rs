@@ -24,6 +24,16 @@ pub struct SceneClip {
     /// in focus mode "face" reads it (`regions::face_at`). Absent: no track, the region's own point.
     #[serde(default)]
     pub face_track: Vec<[f32; 3]>,
+    /// Quarts de tour horaires qui remettent à l'endroit l'image du fichier caméra (0, 90, 180,
+    /// 270), en plus de la rotation du conteneur : une caméra posée sur le côté. Le décodeur
+    /// tourne l'image une fois, et tout ce qui suit voit une image droite (côtés échangés pour
+    /// 90 et 270). Absent : 0, comme dans toute scène écrite avant ce champ.
+    #[serde(default)]
+    pub webcam_rotation: u16,
+    /// Idem pour le fichier du chemin écran. Une prise qui est elle-même la caméra (tête parlante,
+    /// prise caméra seule) est décodée ici : sa rotation est celle-ci, pas `webcam_rotation`.
+    #[serde(default)]
+    pub screen_rotation: u16,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -74,6 +84,12 @@ pub struct SceneLayout {
     /// Opacité de l'ombre portée de la caméra, 0..1. Absent : 0,35.
     #[serde(default)]
     pub webcam_shadow: Option<f32>,
+    /// The stroke around the camera, as a fraction of the frame's short side. Absent: none.
+    #[serde(default)]
+    pub webcam_border_frac: Option<f32>,
+    /// The stroke's colour, "#rrggbb". Absent: white.
+    #[serde(default)]
+    pub webcam_border_color: Option<String>,
     /// Picture-in-picture : le coin ou le milieu de bord où la caméra est ancrée, à marge
     /// constante du bord (`WEBCAM_ANCHORS`, TS : "top-left", "top", …, "bottom-right"). Le
     /// rétrécissement du zoom réactif se fait vers lui (`anchor_fractions`). Absent : le centre.
@@ -597,6 +613,11 @@ pub struct SceneAnnotation {
     /// The length of that way in and out, in milliseconds.
     #[serde(default)]
     pub image_animation_ms: Option<f32>,
+    /// Drawn behind the speaker: after the camera, then the person is drawn again over it through
+    /// the segmentation mask. Without a mask (no camera, or a backend that has no such pass) it is
+    /// drawn on top like any other annotation.
+    #[serde(default)]
+    pub behind: bool,
 }
 
 impl SceneAnnotation {
@@ -631,6 +652,11 @@ pub struct SceneAnnotationText {
     /// s'accordent à n'importe quelle résolution.
     pub font_size_rel: f32,
     pub font_family: String,
+    /// A family that ships with the app, drawn instead of `font_family` when that font is not on
+    /// the machine (an own look naming a Mac font). Absent: the text draws as it always did,
+    /// whatever the family. Only text that asks for it falls back.
+    #[serde(default)]
+    pub font_fallback: Option<String>,
     pub font_weight: String,
     pub font_style: String,
     pub text_decoration: String,
@@ -649,6 +675,14 @@ pub struct SceneAnnotationText {
     pub vertical_align: Option<String>,
     #[serde(default)]
     pub animation: Option<String>,
+    /// How long that animation takes to come in, in milliseconds. Absent: today's constant
+    /// (`TEXT_ANIMATION_DURATION_MS`); `0` is no motion at that end. Only a caption of a look
+    /// sends it (its subtitle comes in over 8 frames, not 700 ms); an annotation never does.
+    #[serde(default)]
+    pub animation_ms: Option<f32>,
+    /// The same for the way out (`TEXT_EXIT_DURATION_MS` when absent).
+    #[serde(default)]
+    pub animation_out_ms: Option<f32>,
     /// Ce qu'une partie du texte fait autrement : le mot qui s'allume, le mot d'accent. Absent :
     /// le texte uni de toujours.
     #[serde(default)]
@@ -661,6 +695,10 @@ pub struct SceneAnnotationText {
     /// Illisible : pareil, un projet édité à la main ne perd pas toute sa scène pour un effet.
     #[serde(default, deserialize_with = "lenient_fx")]
     pub fx: Option<SceneTextFx>,
+    /// `"difference"`: the word inverts what is behind it (white text only; macOS draws it, the
+    /// other backends ignore the key and draw a plain white word). Any other value means nothing.
+    #[serde(default)]
+    pub blend: Option<String>,
 }
 
 fn lenient_fx<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<SceneTextFx>, D::Error> {
@@ -724,6 +762,17 @@ pub struct SceneLinePlate {
     pub pad_y_em: f32,
     #[serde(default)]
     pub block: bool,
+    /// An outline along the plate's own edge. Absent: no outline. The other backends ignore it.
+    #[serde(default)]
+    pub stroke: Option<SceneLinePlateStroke>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SceneLinePlateStroke {
+    pub color: String,
+    /// Stroke width, in font sizes.
+    pub em: f32,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -762,6 +811,10 @@ pub struct SceneTextRun {
     pub pill: Option<String>,
     #[serde(default)]
     pub font_family: Option<String>,
+    /// A shipped family drawn when `font_family` is not installed (macOS only; the other backends
+    /// ignore it).
+    #[serde(default)]
+    pub font_fallback: Option<String>,
     #[serde(default)]
     pub size_mul: Option<f32>,
     #[serde(default)]
@@ -1287,6 +1340,12 @@ pub struct SceneWebcamEffect {
 }
 
 impl SceneWebcamEffect {
+    /// Whether the scene needs the person mask: an effect that draws with it, or `"matte"`, which
+    /// draws the camera as filmed and keeps the mask only for graphics behind the speaker.
+    pub(crate) fn wants_mask(&self) -> bool {
+        self.shader_code() > 0.0 || self.mode == "matte"
+    }
+
     /// Code passé au shader dans `fx.z` : 0 = aucun (la webcam se dessine telle quelle),
     /// 1 = détourage, 2 = flou, 3 = fond personnalisé.
     pub(crate) fn shader_code(&self) -> f32 {
@@ -1538,6 +1597,24 @@ impl Scene {
 
 #[cfg(test)]
 mod tests {
+    fn text_with_line_plate(stroke: &str) -> SceneAnnotationText {
+        serde_json::from_str(&format!(
+            r##"{{"content":"Hi","color":"#ffffff","backgroundColor":"transparent","fontSizeRel":0.05,"fontFamily":"Helvetica","fontWeight":"bold","fontStyle":"normal","textDecoration":"none","textAlign":"center","fx":{{"linePlate":{{"color":"#000000","radiusEm":0.3,"padXEm":0.5,"padYEm":0.2,"block":true{stroke}}}}}}}"##
+        ))
+        .expect("text annotation")
+    }
+
+    #[test]
+    fn a_line_plate_can_carry_a_stroke() {
+        let with = text_with_line_plate(r##","stroke":{"color":"#ffffff","em":0.08}"##);
+        let plate = with.fx.unwrap().line_plate.unwrap();
+        let stroke = plate.stroke.expect("stroke");
+        assert_eq!(stroke.color, "#ffffff");
+        assert!((stroke.em - 0.08).abs() < 1e-6);
+        let without = text_with_line_plate("");
+        assert!(without.fx.unwrap().line_plate.unwrap().stroke.is_none());
+    }
+
     fn scene_with_regions(regions: Vec<SceneCameraFullscreenRegion>) -> Scene {
         let json = r##"{"clips":[],"layout":{"preset":"picture-in-picture","webcamSize":1,"webcamShape":"rectangle","webcamMirror":false,"webcamPosition":null,"webcamReactiveZoom":false},"effects":{"padding":0,"blur":false,"shadow":0,"roundnessFrac":0,"motionBlur":0},"background":{"kind":"color","color":"#000000"},"zoomRegions":[],"cursor":{"show":false,"size":1,"smoothing":0,"motionBlur":0,"clickBounce":0,"clipToBounds":false,"theme":"default"},"cropByClip":[],"output":{"width":1920,"height":1080,"fps":null}}"##;
         let mut scene = Scene::from_json(json).expect("scene json");
@@ -1921,6 +1998,84 @@ mod annotation_tests {
         assert!(ann.figure.is_none() && ann.blur.is_none());
     }
 
+    #[test]
+    fn a_text_asks_for_a_fallback_font_only_when_it_carries_the_key() {
+        let text_json = |extra: &str| {
+            scene_json(&format!(
+                r##"[{{"id":"ann1","startSec":0.0,"endSec":1.0,"kind":"text","x":0.1,"y":0.1,"w":0.5,"h":0.1,"zIndex":0,"text":{{"content":"Bonjour","color":"#ffffff","backgroundColor":"transparent","fontSizeRel":0.03,"fontFamily":"CF Asty Std Black",{extra}"fontWeight":"bold","fontStyle":"normal","textDecoration":"none","textAlign":"center"}}}}]"##
+            ))
+        };
+        let font_fallback = |json: &str| {
+            let scene = Scene::from_json(json).expect("parse texte");
+            scene.annotations[0].text.as_ref().expect("payload texte").font_fallback.clone()
+        };
+        assert_eq!(
+            font_fallback(&text_json(r#""fontFallback":"Geologica Black","#)).as_deref(),
+            Some("Geologica Black")
+        );
+        // An older payload (and every annotation, which never sends it) has none.
+        assert_eq!(font_fallback(&text_json("")), None);
+    }
+
+    #[test]
+    fn a_text_can_ask_for_the_difference_blend() {
+        let text_json = |extra: &str| {
+            scene_json(&format!(
+                r##"[{{"id":"ann1","startSec":0.0,"endSec":1.0,"kind":"text","x":0.1,"y":0.1,"w":0.5,"h":0.1,"zIndex":0,"text":{{"content":"Bonjour","color":"#ffffff","backgroundColor":"transparent","fontSizeRel":0.03,"fontFamily":"Inter",{extra}"fontWeight":"bold","fontStyle":"normal","textDecoration":"none","textAlign":"center"}}}}]"##
+            ))
+        };
+        let blend = |json: &str| {
+            let scene = Scene::from_json(json).expect("parse texte");
+            scene.annotations[0].text.as_ref().expect("payload texte").blend.clone()
+        };
+        assert_eq!(blend(&text_json(r#""blend":"difference","#)).as_deref(), Some("difference"));
+        assert_eq!(blend(&text_json("")), None);
+    }
+
+    #[test]
+    fn a_run_can_name_a_fallback_family() {
+        let text_json = |run: &str| {
+            scene_json(&format!(
+                r##"[{{"id":"ann1","startSec":0.0,"endSec":1.0,"kind":"text","x":0.1,"y":0.1,"w":0.5,"h":0.1,"zIndex":0,"text":{{"content":"AB CD","color":"#ffffff","backgroundColor":"transparent","fontSizeRel":0.03,"fontFamily":"Inter","fontWeight":"bold","fontStyle":"normal","textDecoration":"none","textAlign":"center","runs":[{{"start":3,"len":2{run}}}]}}}}]"##
+            ))
+        };
+        let fallback = |json: &str| {
+            let scene = Scene::from_json(json).expect("parse texte");
+            scene.annotations[0].text.as_ref().expect("payload texte").runs[0].font_fallback.clone()
+        };
+        assert_eq!(
+            fallback(&text_json(r#","fontFamily":"Nope","fontFallback":"Geologica Black""#)).as_deref(),
+            Some("Geologica Black")
+        );
+        assert_eq!(fallback(&text_json(r#","fontFamily":"Nope""#)), None);
+    }
+
+    #[test]
+    fn a_text_carries_the_lengths_of_its_animation_only_when_it_has_them() {
+        let text_json = |extra: &str| {
+            scene_json(&format!(
+                r##"[{{"id":"ann1","startSec":0.0,"endSec":1.0,"kind":"text","x":0.1,"y":0.1,"w":0.5,"h":0.1,"zIndex":0,"text":{{"content":"Bonjour","color":"#ffffff","backgroundColor":"transparent","fontSizeRel":0.03,"fontFamily":"Inter",{extra}"fontWeight":"bold","fontStyle":"normal","textDecoration":"none","textAlign":"center","animation":"fade"}}}}]"##
+            ))
+        };
+        let lengths = |json: &str| {
+            let scene = Scene::from_json(json).expect("parse texte");
+            let text = scene.annotations[0].text.as_ref().expect("payload texte").clone();
+            (text.animation_ms, text.animation_out_ms)
+        };
+        assert_eq!(
+            lengths(&text_json(r#""animationMs":266.7,"animationOutMs":200,"#)),
+            (Some(266.7), Some(200.0))
+        );
+        // A zero is a length (no motion at that end), not an absent one.
+        assert_eq!(
+            lengths(&text_json(r#""animationMs":266.7,"animationOutMs":0,"#)),
+            (Some(266.7), Some(0.0))
+        );
+        // An older payload (and every annotation, which never sends them) has none: the
+        // animation keeps its 700 ms in and 300 ms out.
+        assert_eq!(lengths(&text_json("")), (None, None));
+    }
+
     /// Le rect écran arbitraire des tests d'ancrage : décalé ET rétréci, comme un
     /// écran que le padding a rentré dans le cadre.
     const PADDED_SCREEN: [f32; 4] = [0.1, 0.1, 0.8, 0.8];
@@ -2004,6 +2159,24 @@ mod annotation_tests {
             filtered.annotations.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
             vec!["keep", "under-trim"]
         );
+    }
+
+    /// A camera on its side: each clip carries the clockwise quarter turns that make its camera
+    /// file's picture upright (`webcamRotation`) and its screen path's (`screenRotation`; a
+    /// camera-only take is decoded there). Every scene written before them has neither, which is 0.
+    #[test]
+    fn clip_rotations_arrive_from_the_scene_json_and_default_to_none() {
+        let json = scene_json("[]").replace(
+            r#""clips":[]"#,
+            r#""clips":[{"screenPath":"/s.mp4","webcamPath":"/w.mov","sourceStartSec":0,"sourceEndSec":10,"webcamOffsetSec":0,"webcamRotation":90},
+                        {"screenPath":"/h.mov","webcamPath":"","sourceStartSec":0,"sourceEndSec":10,"webcamOffsetSec":0,"screenRotation":270},
+                        {"screenPath":"/s.mp4","webcamPath":"/w.mov","sourceStartSec":0,"sourceEndSec":10,"webcamOffsetSec":0,"webcamRotation":180,"screenRotation":90},
+                        {"screenPath":"/s.mp4","webcamPath":"/w.mov","sourceStartSec":0,"sourceEndSec":10,"webcamOffsetSec":0}]"#,
+        );
+        let scene = Scene::from_json(&json).expect("parse");
+        let turns: Vec<(u16, u16)> =
+            scene.clips.iter().map(|c| (c.webcam_rotation, c.screen_rotation)).collect();
+        assert_eq!(turns, vec![(90, 0), (0, 270), (180, 90), (0, 0)]);
     }
 
     /// The camera's zooms and each clip's face track arrive from the scene JSON, and the camera's

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 // The caption pane's fixed choices are rows of buttons and its word counts are sliders: one
-// click each, no list to open. The translation target stays a list — fifteen languages.
+// click each, no list to open.
 
 import "@testing-library/jest-dom";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
@@ -40,19 +40,19 @@ afterEach(() => {
 });
 
 describe("caption choices", () => {
-	it("offers the display language only once there is a translation to switch to", () => {
-		show();
-		expect(screen.queryByRole("group", { name: "Display" })).not.toBeInTheDocument();
-		cleanup();
-
-		show({ captionTranslations: { fr: { label: "Français", byAsset: {} } } });
-		const row = screen.getByRole("group", { name: "Display" });
-		expect(within(row).getByRole("button", { name: "Original (transcript)" })).toHaveAttribute(
-			"aria-pressed",
-			"true",
-		);
-		fireEvent.click(within(row).getByRole("button", { name: "Français" }));
-		expect(stored().language).toBe("fr");
+	it("shows no translate or display controls, even when the project has a translation", () => {
+		// Once with the translation only held in the file, once with it also on screen: the old pane
+		// offered "Delete this translation" only in the second case.
+		for (const captions of [{ enabled: true }, { enabled: true, language: "fr" }]) {
+			show({ captions, captionTranslations: { fr: { label: "Français", byAsset: {} } } });
+			expect(screen.queryByRole("group", { name: "Display" })).toBeNull();
+			expect(screen.queryByText("Translate")).toBeNull();
+			// Nothing of the old section is left: its picker, its button, its note and its delete.
+			expect(screen.queryByRole("combobox")).toBeNull();
+			expect(screen.queryByText("Delete this translation")).toBeNull();
+			expect(screen.queryByText(/Translations are stored beside the transcript/)).toBeNull();
+			cleanup();
+		}
 	});
 
 	it("shows each font as a specimen of itself and writes the one clicked", () => {

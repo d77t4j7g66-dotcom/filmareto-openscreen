@@ -75,24 +75,52 @@ export interface FramePositionTarget {
 /** A camera's shape when its file never said: the layout's own fallback. */
 const FALLBACK_CAMERA: Dims = { width: 1280, height: 720 };
 
-/** The frame is narrower than the camera, so the camera is cut to it as it fills the frame. */
-function cameraCutNarrower(document: AxcutDocument, asset: AxcutAsset, dims: Record<string, Dims>) {
+/** The camera's shape and the frame's, width over height, for the cut of a camera filling the frame. */
+function cameraAndFrameAspects(
+	document: AxcutDocument,
+	asset: AxcutAsset,
+	dims: Record<string, Dims>,
+) {
 	const frame = resolveAspectRatioValue(document, getEditorSettings(document).aspectRatio, dims);
 	const { width, height } =
 		asset.cameraTrack?.width && asset.cameraTrack.height
 			? { width: asset.cameraTrack.width, height: asset.cameraTrack.height }
 			: FALLBACK_CAMERA;
+	return { camera: width / height, frame };
+}
+
+/** The frame is narrower than the camera, so the camera is cut to it as it fills the frame. */
+function cameraCutNarrower(document: AxcutDocument, asset: AxcutAsset, dims: Record<string, Dims>) {
 	// Any format narrower than the camera cuts it, a square one included.
-	return width / height > frame * 1.01;
+	const { camera, frame } = cameraAndFrameAspects(document, asset, dims);
+	return camera > frame * 1.01;
+}
+
+/**
+ * A portrait camera in a frame wider than it, so it is cut to the frame from above and below: in
+ * a 16:9, square or 4:3 frame. The same margin as the other way round, so a camera of the frame's
+ * own shape has no cut to place on either axis.
+ *
+ * Only a portrait camera picture (upright, taller than wide). A landscape camera narrower than the
+ * frame (a 4:3 webcam in 16:9, a 16:9 camera in an ultrawide or Auto frame) is cut that way too,
+ * but it never had a Frame position control there before portrait cameras, and a landscape camera
+ * keeps behaving as it did.
+ */
+function cameraCutShorter(document: AxcutDocument, asset: AxcutAsset, dims: Record<string, Dims>) {
+	const { camera, frame } = cameraAndFrameAspects(document, asset, dims);
+	return camera < 1 && camera * 1.01 < frame;
 }
 
 /**
  * What "Frame position" places for `clip`, or `null` when there is nothing to place.
  *
  * - A camera take: its own cut, while the format is filled (as before the move).
- * - A screen take with a visible camera: the camera's cut, while the output is vertical and the
- *   camera wider than it, so the camera filling the frame is cut narrower than it was filmed.
- * - Anything else (a screen with no camera, a hidden camera, a landscape output): nothing.
+ * - A screen take with a visible camera: the camera's cut, while the frame is not the camera's
+ *   own shape. Narrower than the camera (a vertical output, a wide camera) it is moved across;
+ *   wider than a portrait camera (in a landscape or square output) it is moved up and down. A
+ *   landscape camera in a wider frame has nothing to place (`cameraCutShorter`).
+ * - Anything else (a screen with no camera, a hidden camera, a frame of the camera's own shape):
+ *   nothing.
  */
 export function framePositionTarget(
 	document: AxcutDocument,
@@ -116,7 +144,14 @@ export function framePositionTarget(
 		};
 	}
 	if (assetCameraSource(asset).path === "") return null;
-	if (!cameraCutNarrower(document, asset, probedAssetDims)) return null;
+	// The axes the camera's cut can move on: across it when the frame is narrower than the camera,
+	// up and down when the frame is wider than a portrait camera. A camera of the frame's own shape
+	// has no cut to place.
+	const axes = {
+		horizontal: cameraCutNarrower(document, asset, probedAssetDims),
+		vertical: cameraCutShorter(document, asset, probedAssetDims),
+	};
+	if (!axes.horizontal && !axes.vertical) return null;
 	const own = getClipEditorSettings(document, clip);
 	// A zoomed crop is placed by the "Webcam crop" framing below it, which moves the rect it
 	// cuts; the compositor centres the cover inside a zoomed crop, so the pan here would move
@@ -125,7 +160,7 @@ export function framePositionTarget(
 	return {
 		kind: "camera",
 		key: "webcamCoverPan",
-		axes: { horizontal: true, vertical: false },
+		axes,
 		auto: true,
 		travel: null,
 		mirrored: own.webcamMirrored,

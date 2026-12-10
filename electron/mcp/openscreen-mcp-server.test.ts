@@ -10,6 +10,10 @@ import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { builtInLook } from "../../src/lib/ai-edition/looks/catalog";
+import { myLookFrom } from "../../src/lib/ai-edition/looks/mine";
+import type { Look } from "../../src/lib/ai-edition/looks/model";
+import { withLook } from "../../src/lib/ai-edition/looks/project";
 import {
 	type AxcutDocument,
 	createEmptyDocument,
@@ -146,6 +150,8 @@ async function connect(
 		editsAllowed?: boolean;
 		headers?: Record<string, string>;
 		media?: Pick<McpToolDeps, "openVideo" | "approveMedia">;
+		/** The owner's own looks, as the app's store has them. Absent: no store. */
+		looks?: McpToolDeps["looks"];
 	} = {},
 ) {
 	const editsAllowed = () => options.editsAllowed ?? true;
@@ -155,6 +161,7 @@ async function connect(
 		projects,
 		editsAllowed,
 		version: "0.0.0",
+		looks: options.looks,
 		...options.media,
 	};
 	const unused = () => {
@@ -247,6 +254,119 @@ describe("the MCP tool surface", () => {
 		expect(byName.get("restoreCheckpoint")?.destructiveHint).toBe(true);
 	});
 
+	it("lists the caption line tools as writes", async () => {
+		const mcp = await connect(new FakeEditor());
+		const { tools } = await mcp.listTools();
+		const byName = new Map(tools.map((t) => [t.name, t]));
+		const propertiesOf = (name: string) =>
+			Object.keys(byName.get(name)?.inputSchema.properties ?? {});
+		for (const name of [
+			"cutCaptionLine",
+			"joinCaptionLines",
+			"hideCaptionWords",
+			"fixCaptionWords",
+			"matchCaptionScript",
+			"setCaptionScript",
+			"setCaptionEmphasis",
+			"removeCaptionEmphasis",
+			"suggestCaptionEmphasis",
+			"keepCaptionEmphasis",
+			"setCaptionGraphic",
+			"removeCaptionGraphic",
+			"setCaptionsUp",
+			"applyLookToGraphics",
+		]) {
+			expect(byName.has(name), name).toBe(true);
+			expect(byName.get(name)?.annotations?.readOnlyHint, name).toBe(false);
+			expect(byName.get(name)?.annotations?.destructiveHint, name).toBe(false);
+			expect(propertiesOf(name), name).toContain("projectId");
+		}
+		expect(propertiesOf("joinCaptionLines")).toEqual(
+			expect.arrayContaining(["assetId", "fromWordId", "toWordId", "alone"]),
+		);
+		expect(propertiesOf("fixCaptionWords")).toEqual(
+			expect.arrayContaining(["assetId", "wordIds", "text"]),
+		);
+		expect(propertiesOf("setCaptionEmphasis")).toEqual(
+			expect.arrayContaining(["assetId", "fromWordId", "toWordId", "kind", "text", "projectId"]),
+		);
+		expect(propertiesOf("removeCaptionEmphasis")).toEqual(
+			expect.arrayContaining(["assetId", "entryId", "projectId"]),
+		);
+		expect(propertiesOf("keepCaptionEmphasis")).toEqual(
+			expect.arrayContaining(["assetId", "entryIds", "projectId"]),
+		);
+		expect(propertiesOf("setCaptionSettings")).toEqual(
+			expect.arrayContaining(["emphasisKinds", "emphasisColor"]),
+		);
+		expect(propertiesOf("setCaptionGraphic")).toEqual(
+			expect.arrayContaining([
+				"assetId",
+				"fromWordId",
+				"toWordId",
+				"kind",
+				"text",
+				"name",
+				"role",
+				"tag",
+				"projectId",
+			]),
+		);
+		expect(propertiesOf("removeCaptionGraphic")).toEqual(
+			expect.arrayContaining(["assetId", "entryId", "rowWordId", "projectId"]),
+		);
+		expect(propertiesOf("setCaptionsUp")).toEqual(
+			expect.arrayContaining(["assetId", "fromWordId", "toWordId", "up", "projectId"]),
+		);
+		expect(propertiesOf("applyLookToGraphics")).toContain("projectId");
+		// The list reads only.
+		expect(byName.get("listCaptionGraphics")?.annotations?.readOnlyHint).toBe(true);
+		expect(byName.get("listCaptionGraphics")?.annotations?.destructiveHint).toBe(false);
+		expect(propertiesOf("listCaptionGraphics")).toContain("projectId");
+	});
+
+	it("lists none of the three translation tools the app has left behind", async () => {
+		const mcp = await connect(new FakeEditor());
+		const { tools } = await mcp.listTools();
+		const names = tools.map((t) => t.name);
+		for (const name of [
+			"getCaptionTranslationUnits",
+			"putCaptionTranslation",
+			"removeCaptionTranslation",
+		]) {
+			expect(names, name).not.toContain(name);
+		}
+		const setCaptionSettings = tools.find((t) => t.name === "setCaptionSettings");
+		expect(Object.keys(setCaptionSettings?.inputSchema.properties ?? {})).not.toContain("language");
+	});
+
+	it("offers setCaptionSettings a look in place of a style, and saveCaptionLook as a write that takes a name", async () => {
+		const mcp = await connect(new FakeEditor());
+		const { tools } = await mcp.listTools();
+		const byName = new Map(tools.map((t) => [t.name, t]));
+		const propertiesOf = (name: string) =>
+			Object.keys(byName.get(name)?.inputSchema.properties ?? {});
+		expect(propertiesOf("setCaptionSettings")).toContain("look");
+		expect(propertiesOf("setCaptionSettings")).not.toContain("style");
+		expect(byName.get("saveCaptionLook")?.annotations?.readOnlyHint).toBe(false);
+		expect(byName.get("saveCaptionLook")?.annotations?.destructiveHint).toBe(false);
+		expect(propertiesOf("saveCaptionLook")).toEqual(expect.arrayContaining(["name", "projectId"]));
+		expect(byName.get("saveCaptionLook")?.description).toBe(TOOL_DESCRIPTIONS.saveCaptionLook);
+	});
+
+	it("offers getCaptions a window and setCaptionSettings the line rules", async () => {
+		const mcp = await connect(new FakeEditor());
+		const { tools } = await mcp.listTools();
+		const byName = new Map(tools.map((t) => [t.name, t]));
+		const propertiesOf = (name: string) =>
+			Object.keys(byName.get(name)?.inputSchema.properties ?? {});
+		expect(propertiesOf("getCaptions")).toEqual(expect.arrayContaining(["fromSec", "toSec"]));
+		expect(byName.get("getCaptions")?.annotations?.readOnlyHint).toBe(true);
+		expect(propertiesOf("setCaptionSettings")).toEqual(
+			expect.arrayContaining(["maxCharsPerLine", "keepPunctuation", "breakAtPunctuation"]),
+		);
+	});
+
 	it("hands the client the in-app agent's guidance as server instructions", async () => {
 		const mcp = await connect(new FakeEditor());
 		expect(mcp.getInstructions()).toContain("Time-bases (do not mix them up)");
@@ -308,6 +428,58 @@ describe("calling a tool", () => {
 			startSec: trim?.startSec,
 			endSec: trim?.endSec,
 		});
+	});
+
+	it("names a stale style or language argument of setCaptionSettings under ignored", async () => {
+		// The server validates the arguments with the tool's schema before the executor sees them: it
+		// must not strip the two arguments the executor reports (and must not offer them either).
+		const editor = new FakeEditor();
+		const mcp = await connect(editor);
+		const result = await mcp.callTool({
+			name: "setCaptionSettings",
+			arguments: { enabled: true, style: "tiktok", language: "fr" },
+		});
+		expect(result.isError).toBeFalsy();
+		const read = JSON.parse(resultText(result)) as Record<string, unknown>;
+		expect(read.ignored).toEqual(["style", "language"]);
+		expect(read.ignoredNote).toMatch(/choose a look with look/);
+		expect(editor.applied).toHaveLength(1);
+	});
+
+	it("cuts a caption line in one saved edit, and a refusal saves nothing", async () => {
+		const editor = fillerEditor();
+		const mcp = await connect(editor);
+		const cut = await mcp.callTool({
+			name: "cutCaptionLine",
+			arguments: { assetId: "asset_1", wordId: "filler" },
+		});
+		expect(cut.isError).toBeFalsy();
+		expect(editor.applied).toHaveLength(1);
+		expect(editor.document?.transcripts[0]?.words[0]?.caption).toEqual({ breakAfter: true });
+
+		const refused = await mcp.callTool({
+			name: "cutCaptionLine",
+			arguments: { assetId: "asset_1", wordId: "ghost" },
+		});
+		expect(refused.isError).toBe(true);
+		expect(resultText(refused)).toContain("ghost");
+		expect(editor.applied).toHaveLength(1);
+	});
+
+	it("reads the caption lines the editor shows, one per cut", async () => {
+		const editor = fillerEditor();
+		const mcp = await connect(editor);
+		await mcp.callTool({
+			name: "cutCaptionLine",
+			arguments: { assetId: "asset_1", wordId: "filler" },
+		});
+		const read = JSON.parse(
+			resultText(await mcp.callTool({ name: "getCaptions", arguments: {} })),
+		) as { lines: Array<{ words: Array<{ wordId: string }> }> };
+		expect(read.lines.map((line) => line.words.map((w) => w.wordId))).toEqual([
+			["filler"],
+			["meaningful"],
+		]);
 	});
 
 	it("keeps the asset qualifier when MCP words have duplicate IDs across recordings", async () => {
@@ -985,5 +1157,81 @@ describe("the HTTP guard", () => {
 
 	it("rejects any path but the endpoint", async () => {
 		expect((await post({ Authorization: `Bearer ${TOKEN}` }, "/other")).status).toBe(404);
+	});
+});
+
+describe("looks through the MCP server", () => {
+	const neon = builtInLook("neon") as Look;
+	const own = myLookFrom(neon, "My neon", [], () => "mine_ab12cd34");
+
+	function fakeLooks(initial: Look[] = [own]) {
+		const saved: Look[] = [];
+		const runtime: NonNullable<McpToolDeps["looks"]> = {
+			list: async () => [...initial],
+			save: async (look) => {
+				saved.push(look);
+				return [...initial, look];
+			},
+		};
+		return { runtime, saved };
+	}
+
+	it("lists the owner's looks in getCaptions, and applies one by its id to the editor's project", async () => {
+		const editor = new FakeEditor();
+		const { runtime } = fakeLooks();
+		const mcp = await connect(editor, { looks: runtime });
+		const read = JSON.parse(
+			resultText(await mcp.callTool({ name: "getCaptions", arguments: {} })),
+		) as { choices: { looks: Array<{ id: string }> } };
+		expect(read.choices.looks.map((look) => look.id)).toContain("mine_ab12cd34");
+		const set = await mcp.callTool({
+			name: "setCaptionSettings",
+			arguments: { look: "mine_ab12cd34" },
+		});
+		expect(set.isError).toBeFalsy();
+		expect(editor.applied).toHaveLength(1);
+		expect(editor.document?.project.look).toMatchObject({ id: "mine_ab12cd34", source: "mine" });
+	});
+
+	it("saves the project's look through the store, and the project itself is not edited", async () => {
+		const editor = new FakeEditor();
+		editor.document = withLook(editor.document as AxcutDocument, neon);
+		const { runtime, saved } = fakeLooks([]);
+		const mcp = await connect(editor, { looks: runtime });
+		const result = await mcp.callTool({ name: "saveCaptionLook", arguments: { name: "Launch" } });
+		expect(result.isError).toBeFalsy();
+		expect(saved).toHaveLength(1);
+		expect(saved[0]).toMatchObject({ source: "mine", name: "Launch" });
+		expect(JSON.parse(resultText(result))).toMatchObject({ saved: saved[0].id, name: "Launch" });
+		expect(editor.applied).toHaveLength(0);
+	});
+
+	it("refuses to save while MCP edits are off, and the store is not touched", async () => {
+		const editor = new FakeEditor();
+		editor.document = withLook(editor.document as AxcutDocument, neon);
+		const { runtime, saved } = fakeLooks([]);
+		const mcp = await connect(editor, { looks: runtime, editsAllowed: false });
+		const result = await mcp.callTool({ name: "saveCaptionLook", arguments: { name: "Launch" } });
+		expect(result.isError).toBe(true);
+		expect(JSON.parse(resultText(result)).code).toBe("consent_required");
+		expect(saved).toEqual([]);
+	});
+
+	it("refuses to save a project that has no look, and the store is not touched", async () => {
+		const { runtime, saved } = fakeLooks([]);
+		const mcp = await connect(new FakeEditor(), { looks: runtime });
+		const result = await mcp.callTool({ name: "saveCaptionLook", arguments: { name: "Launch" } });
+		expect(result.isError).toBe(true);
+		expect(resultText(result)).toContain("Choose a look first");
+		expect(saved).toEqual([]);
+	});
+
+	it("says there is no store when the server has none, and saves nothing", async () => {
+		const editor = new FakeEditor();
+		editor.document = withLook(editor.document as AxcutDocument, neon);
+		const mcp = await connect(editor);
+		const result = await mcp.callTool({ name: "saveCaptionLook", arguments: { name: "Launch" } });
+		expect(result.isError).toBe(true);
+		expect(resultText(result)).toMatch(/not saved/i);
 	});
 });

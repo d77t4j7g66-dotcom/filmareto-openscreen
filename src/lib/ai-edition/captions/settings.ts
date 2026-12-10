@@ -11,14 +11,35 @@
 
 import { DEFAULT_TEXT_FONT_FAMILY, resolveTextFontFamily } from "@/lib/textFonts";
 import { clamp } from "@/utils/math";
+import { applyLookPatch, splitPatchForLook } from "../looks/patch";
+import { lookKindForAspect, readProjectLook } from "../looks/read";
+import { resolveLookSettings } from "../looks/resolve";
 import type { AxcutDocument } from "../schema";
 import { textForPlate } from "../textContrast";
 import { type TranscriptLane, voiceoverPlacements } from "../timeline/aggregated-transcript";
+import {
+	CAPTION_INSET_X_MAX,
+	CAPTION_INSET_Y_MAX,
+	CAPTION_LANDSCAPE_ASPECT,
+	CAPTION_MAX_CHARS_PER_LINE_MAX,
+	CAPTION_MAX_CHARS_PER_LINE_MIN,
+	CAPTION_PLATE_OPACITY_MAX,
+	CAPTION_PLATE_OPACITY_MIN,
+} from "./limits";
 import { CAPTION_STYLE_FIT, CAPTION_STYLES, type CaptionStyleId } from "./styleCatalog";
 import { CAPTION_WORDS_PER_LINE_MAX, CAPTION_WORDS_PER_LINE_MIN } from "./wordsPerLine";
 
 export {
-	CAPTION_STYLE_GROUPS,
+	CAPTION_FONT_SIZE_MAX,
+	CAPTION_FONT_SIZE_MIN,
+	CAPTION_INSET_X_MAX,
+	CAPTION_INSET_Y_MAX,
+	CAPTION_MAX_CHARS_PER_LINE_MAX,
+	CAPTION_MAX_CHARS_PER_LINE_MIN,
+	CAPTION_PLATE_OPACITY_MAX,
+	CAPTION_PLATE_OPACITY_MIN,
+} from "./limits";
+export {
 	CAPTION_STYLES,
 	type CaptionStyleId,
 	TITLE_STYLE_IDS,
@@ -97,7 +118,15 @@ export interface CaptionFx {
 	bevel?: number;
 	trackingEm?: number;
 	/** A box behind each line. */
-	linePlate?: { color: string; radiusEm: number; padXEm: number; padYEm: number; block?: boolean };
+	linePlate?: {
+		color: string;
+		radiusEm: number;
+		padXEm: number;
+		padYEm: number;
+		block?: boolean;
+		/** An outline round the plate, in em of the font. */
+		stroke?: { color: string; em: number };
+	};
 	/** Line spacing as a multiple of the font's own. */
 	leading?: number;
 	/** How the block arrives. */
@@ -198,7 +227,53 @@ export interface CaptionSettings {
 	emoji: boolean;
 	/** Moves down when a zoom would put the caption on the mouth. */
 	avoidFace: boolean;
+	/**
+	 * Which rules cut the transcript into lines. `"plugin"` is the line engine; `"legacy"` is
+	 * the words-per-line grouping older projects were made with. A project that already stores
+	 * captions but no choice reads `"legacy"`, so opening it changes nothing on screen. A
+	 * project with no stored captions starts on `"plugin"`, and a line edit (`wordEdits.ts`)
+	 * moves a legacy project to it.
+	 */
+	lineRules: CaptionLineRules;
+	/** The most characters a line holds (plugin rules). */
+	maxCharsPerLine: number;
+	/** The punctuation marks a line keeps on screen; every other one is dropped (plugin rules). */
+	keepPunctuation: string;
+	/** A sentence end closes the line (plugin rules). */
+	breakAtPunctuation: boolean;
+	/**
+	 * The fields below are RESOLVED ONLY: `getCaptionSettings` fills them from the project's
+	 * look, and they are `null` for a project with no look. They are never stored and never read
+	 * from the blob, so a patch must not write them either.
+	 *
+	 * The frame the caption keeps to: the column it wraps in (% of the frame width) and the lowest
+	 * the face guard may push it, % up from the bottom (the pill's own bottom padding included).
+	 */
+	safe: { columnPct: number; floorInsetY: number } | null;
+	/** The shipped family drawn in place of `fontFamily` when that font is not installed. */
+	fontFallback: string | null;
+	/** Em per letter to measure `fontFamily` at when the app does not ship it. */
+	letterEm: number | null;
+	/** How a line arrives and leaves, in milliseconds (`"cut"`: not at all). */
+	motion: {
+		kind: "cut" | "ease";
+		enterMs: number;
+		exitMs: number;
+		/** The compositor animation an eased look plays; absent is `fade`. */
+		entrance?: string;
+	} | null;
+	/**
+	 * The emphasis colour, and the face a Key word in line is drawn in (resolved only, like the
+	 * four above): `null` for a project with no look. `sizeMul` is how much bigger than the
+	 * subtitle the marked word is.
+	 */
+	accent: {
+		color: string;
+		inline: { fontFamily: string; fontFallback: string | null; sizeMul: number };
+	} | null;
 }
+
+export type CaptionLineRules = "plugin" | "legacy";
 
 export const DEFAULT_CAPTION_SETTINGS: CaptionSettings = {
 	enabled: false,
@@ -244,19 +319,16 @@ export const DEFAULT_CAPTION_SETTINGS: CaptionSettings = {
 	twoLines: false,
 	emoji: false,
 	avoidFace: true,
+	lineRules: "plugin",
+	maxCharsPerLine: 22,
+	keepPunctuation: "?!;",
+	breakAtPunctuation: true,
+	safe: null,
+	fontFallback: null,
+	letterEm: null,
+	motion: null,
+	accent: null,
 };
-
-/** The font sizes the Captions pane offers, in px at a 1080-high frame. */
-export const CAPTION_FONT_SIZE_MIN = 16;
-export const CAPTION_FONT_SIZE_MAX = 140;
-
-/**
- * Plate opacity bounds. The on/off state belongs to the plate choice alone: an opacity
- * that reached 0 was a second way to switch the plate off, and one past 90% hid the plate's
- * edge against a dark frame for no gain in legibility.
- */
-export const CAPTION_PLATE_OPACITY_MIN = 0.4;
-export const CAPTION_PLATE_OPACITY_MAX = 0.9;
 
 /** The named caption plates. Colour only: the opacity is its own bounded slider. */
 export const CAPTION_PLATES = { dark: "#000000", light: "#ffffff" } as const;
@@ -270,6 +342,19 @@ export function captionPlateOf(settings: CaptionSettings): CaptionPlate | "custo
 	if (color === CAPTION_PLATES.dark) return "dark";
 	if (color === CAPTION_PLATES.light) return "light";
 	return "custom";
+}
+
+/**
+ * The colour the caption's text sits on, as the compositor draws it: the pill of a look
+ * (`fx.linePlate`, drawn over the block plate and under the text), else the block plate, else
+ * `"transparent"`. What the contrast guard must read the text against. `pill: false` leaves the
+ * pill out, for a project with no look: an old style's Text colour row keeps judging against the
+ * block plate alone, as it always did.
+ */
+export function captionTextPlate(settings: CaptionSettings, pill = true): string {
+	const pillColor = pill ? settings.fx?.linePlate?.color : undefined;
+	if (pillColor) return pillColor;
+	return settings.backgroundEnabled ? settings.backgroundColor : "transparent";
 }
 
 /** Choosing a plate turns it on (or off), and moves text that would vanish on it. */
@@ -370,13 +455,31 @@ export function captionUsesWordTimes(settings: CaptionSettings): boolean {
 }
 
 /**
+ * Whether the captions' lines come from the line engine: the plugin line rules, on the original
+ * language. A translation never does: its words are not the transcript's, and the engine reads
+ * only the transcript's.
+ */
+export function captionUsesLineEngine(
+	settings: Partial<Pick<CaptionSettings, "lineRules" | "language">>,
+): boolean {
+	return settings.lineRules === "plugin" && (settings.language ?? null) === null;
+}
+
+/**
  * A piece of a caption as it is shown. Capitals lose the accents Greek capitals do not carry. A
  * question or an exclamation keeps its mark, and Greek writes the question mark as ";".
+ *
+ * Text the line engine wrote (`captionUsesLineEngine`) comes back as it is: the engine has already
+ * decided the case, the tonos and the marks, and deciding them again here would turn «ΝΑΪ» into
+ * «ΝΑΙ» and drop a «…» the look keeps. Settings that say nothing about the line rules are the
+ * legacy ones.
  */
 export function captionShown(
 	text: string,
-	settings: Pick<CaptionSettings, "textCase" | "dropPunctuation">,
+	settings: Pick<CaptionSettings, "textCase" | "dropPunctuation"> &
+		Partial<Pick<CaptionSettings, "lineRules" | "language">>,
 ): string {
+	if (captionUsesLineEngine(settings)) return text;
 	const plain = settings.dropPunctuation ? text.replace(/[.,·:\u2026]+(?=\s|$)/g, "") : text;
 	if (settings.textCase !== "upper") return plain;
 	return plain
@@ -456,9 +559,6 @@ const CAPTION_PLATE_PAD_Y_EM = 0.1;
  */
 const CAPTION_BOX_LINES = 3;
 
-/** Aspect ratio at or above which a frame counts as landscape for the safe column. */
-const CAPTION_LANDSCAPE_ASPECT = 1.5;
-
 /**
  * The column captions are laid out in, as % of frame width. This IS the max-width —
  * derived from the output aspect, never stored, never exposed as a control.
@@ -501,16 +601,6 @@ export function defaultCaptionInsetX(aspectValue: number): number {
 	return aspectValue >= CAPTION_LANDSCAPE_ASPECT ? 10 : 5;
 }
 
-/** Upper bound for the vertical inset, in % of the frame. 50 puts the anchored edge
- *  on the midline — past that the anchor would point into the far half of the frame,
- *  which is what the opposite anchor is for. */
-export const CAPTION_INSET_Y_MAX = 50;
-
-/** Upper bound for the horizontal inset. A finer adjustment on a narrower axis: the
- *  column is already inset from the frame edge, and pushing much past this eats the
- *  wrap width without moving the caption anywhere useful. */
-export const CAPTION_INSET_X_MAX = 25;
-
 /** Where the caption box sits, as percentages of the OUTPUT FRAME.
  *
  *  Not of the screen rect: captions are subtitles, so they belong to the frame the
@@ -543,7 +633,11 @@ export interface CaptionBoxRect {
  * about it is now cheap.
  */
 export function captionBoxRect(settings: CaptionSettings, aspectValue: number): CaptionBoxRect {
-	const column = captionSafeColumn(aspectValue);
+	// A look names its own column (`safe`, resolved for this shape of frame), centred; a project
+	// with no look takes the one the aspect gives.
+	const column = settings.safe
+		? { x: (100 - settings.safe.columnPct) / 2, width: settings.safe.columnPct }
+		: captionSafeColumn(aspectValue);
 	const insetY = clamp(settings.insetY, 0, CAPTION_INSET_Y_MAX);
 	const insetX = clamp(settings.insetX, 0, CAPTION_INSET_X_MAX);
 
@@ -600,14 +694,18 @@ function readEnum<T extends string>(value: unknown, allowed: readonly T[], fallb
 		: fallback;
 }
 
-function legacyBlob(doc: AxcutDocument | null | undefined): Record<string, unknown> | null {
+/** The project's `legacyEditor` passthrough blob, or null when it has none. */
+export function legacyBlob(doc: AxcutDocument | null | undefined): Record<string, unknown> | null {
 	const legacy = doc?.legacyEditor;
 	return typeof legacy === "object" && legacy !== null && !Array.isArray(legacy)
 		? (legacy as Record<string, unknown>)
 		: null;
 }
 
-function storedCaptions(doc: AxcutDocument | null | undefined): Record<string, unknown> | null {
+/** The caption settings as stored in the project, before any reader has touched them. */
+export function storedCaptions(
+	doc: AxcutDocument | null | undefined,
+): Record<string, unknown> | null {
 	const stored = legacyBlob(doc)?.captions;
 	return typeof stored === "object" && stored !== null && !Array.isArray(stored)
 		? (stored as Record<string, unknown>)
@@ -721,13 +819,16 @@ function migrateLegacyPlacement(
 }
 
 /**
- * Read the caption settings, migrating a pre-anchor document on the way through.
+ * The caption settings as the project STORES them, migrating a pre-anchor document on the way
+ * through. The project's look is not in them: read it through `getCaptionSettings`, which is what
+ * a renderer, a preview or a pane wants. This is the base of every write (`patchCaptionSettings`),
+ * so a toggle can never copy a look's values into the blob.
  *
  * `aspectValue` only decides the DEFAULT inset for a document that has never carried
  * caption settings — a 5% inset is right for landscape and lands under the platform
  * chrome on a 9:16 export. Once anything is written, the stored value wins.
  */
-export function getCaptionSettings(
+export function getStoredCaptionSettings(
 	doc: AxcutDocument | null | undefined,
 	aspectValue = 16 / 9,
 ): CaptionSettings {
@@ -752,6 +853,10 @@ export function getCaptionSettings(
 			CAPTION_WORDS_PER_LINE_MAX,
 		),
 	);
+	// A stored blob with no choice is a project made before the line engine: it keeps the
+	// rules it was made with (decision 11). Only a project with NO blob, handled above,
+	// starts on the new ones.
+	const lineRules = readEnum(raw.lineRules, LINE_RULES, "legacy");
 	const fontSize = readNumber(raw.fontSize, d.fontSize, 12, 200);
 	const plate = readPlate(
 		readBoolean(raw.backgroundEnabled, d.backgroundEnabled),
@@ -792,7 +897,10 @@ export function getCaptionSettings(
 		backgroundColor: readString(raw.backgroundColor, d.backgroundColor),
 		...placement,
 		minWordsPerLine: Math.min(minWords, maxWords),
-		maxWordsPerLine: Math.max(minWords, maxWords),
+		// The old grouping reads both bounds, so a pair set the wrong way round is swapped. The line
+		// engine reads only the maximum, so under the plugin rules that is kept as stored (a maximum
+		// of 1 under a stored minimum of 2 is "one word per line", not a pair to put in order).
+		maxWordsPerLine: lineRules === "plugin" ? maxWords : Math.max(minWords, maxWords),
 		textCase: readEnum(raw.textCase, ["as-spoken", "upper"] as const, d.textCase),
 		activeWordColor: typeof raw.activeWordColor === "string" ? raw.activeWordColor : null,
 		activeWordPill: typeof raw.activeWordPill === "string" ? raw.activeWordPill : null,
@@ -817,8 +925,48 @@ export function getCaptionSettings(
 		twoLines: readBoolean(raw.twoLines, d.twoLines),
 		emoji: readBoolean(raw.emoji, d.emoji),
 		avoidFace: readBoolean(raw.avoidFace, d.avoidFace),
+		lineRules,
+		maxCharsPerLine: Math.round(
+			readNumber(
+				raw.maxCharsPerLine,
+				d.maxCharsPerLine,
+				CAPTION_MAX_CHARS_PER_LINE_MIN,
+				CAPTION_MAX_CHARS_PER_LINE_MAX,
+			),
+		),
+		// An empty string is a real choice (keep no mark), so not `readString`, which reads it
+		// as missing.
+		keepPunctuation:
+			typeof raw.keepPunctuation === "string" ? raw.keepPunctuation : d.keepPunctuation,
+		breakAtPunctuation: readBoolean(raw.breakAtPunctuation, d.breakAtPunctuation),
+		// Resolved only: never read from the blob.
+		safe: null,
+		fontFallback: null,
+		letterEm: null,
+		motion: null,
+		accent: null,
 	};
 }
+
+/**
+ * The caption settings the renderer reads: the stored blob with the project's look laid over it
+ * (`resolveLookSettings`, for the shape of this frame), or the stored blob alone when the project
+ * has no look or carries one that is not a look. This is the one seam: every reader of the
+ * settings goes through it, and a project with no look draws exactly as it always did.
+ *
+ * A look decides the face, the lines, the place and the old emphasis switch; the blob keeps what is
+ * not a look setting (Show captions, the lane, the face guard, Claude's emoji).
+ */
+export function getCaptionSettings(
+	doc: AxcutDocument | null | undefined,
+	aspectValue = 16 / 9,
+): CaptionSettings {
+	const stored = getStoredCaptionSettings(doc, aspectValue);
+	const look = readProjectLook(doc);
+	return look ? { ...stored, ...resolveLookSettings(look, aspectValue) } : stored;
+}
+
+const LINE_RULES = ["plugin", "legacy"] as const;
 
 const CAPTION_LANES = ["recording", "voiceover"] as const;
 
@@ -841,8 +989,45 @@ export function resolveCaptionLane(
 
 export type CaptionSettingsPatch = Partial<CaptionSettings>;
 
+/** The settings a look resolves and the blob never stores (see `CaptionSettings.safe`). */
+const RESOLVED_ONLY_KEYS: readonly string[] = [
+	"safe",
+	"fontFallback",
+	"letterEm",
+	"motion",
+	"accent",
+];
+
+/**
+ * The document with these settings as its stored blob. The five that are resolved from a look are
+ * left out: the blob holds what the project stores, and nothing a look can answer for.
+ */
+function withStoredBlob(doc: AxcutDocument, settings: CaptionSettings): AxcutDocument {
+	const captions = Object.fromEntries(
+		Object.entries(settings).filter(([key]) => !RESOLVED_ONLY_KEYS.includes(key)),
+	);
+	return {
+		...doc,
+		legacyEditor: {
+			...(legacyBlob(doc) ?? {}),
+			captions,
+		} as Record<string, unknown>,
+	};
+}
+
 /**
  * Apply a patch and return the new document. Pure — no persistence.
+ *
+ * Every write starts from the STORED settings (`getStoredCaptionSettings`), never from what the
+ * renderer reads (`getCaptionSettings`): the look laid over the blob must not be copied into it,
+ * or a later Customize, or a second look, would be shadowed by stale values.
+ *
+ * A project with no look writes the whole patch into the stored blob, as it always did. A project
+ * with a look (`project.look`) sends each setting to its owner (`splitPatchForLook`): the
+ * subtitle's face, the line rules and the place of the current shape of frame go into the look's
+ * copy, which is rewritten only when the patch carries one of them; Show captions, the lane, the
+ * face guard and Claude's emoji go into the blob; the rest is not kept, because a look never reads
+ * it. The look is clamped into `LOOK_BOUNDS` on the way.
  *
  * There is no re-clamping pass any more, and that absence is the point: an inset is a
  * distance from a named edge, so it means the same thing whatever the font size, the
@@ -860,20 +1045,33 @@ export function patchCaptionSettings(
 	// export wants a much larger inset than a landscape one. Reading without it here
 	// would freeze the landscape default into a 9:16 project — the exact failure the
 	// aspect-derived default exists to prevent.
-	const next: CaptionSettings = { ...getCaptionSettings(doc, aspectValue), ...patch };
-	next.insetY = clamp(next.insetY, 0, CAPTION_INSET_Y_MAX);
-	next.insetX = clamp(next.insetX, 0, CAPTION_INSET_X_MAX);
-	next.backgroundOpacity = clamp(
-		next.backgroundOpacity,
-		CAPTION_PLATE_OPACITY_MIN,
-		CAPTION_PLATE_OPACITY_MAX,
+	const stored = getStoredCaptionSettings(doc, aspectValue);
+	const look = readProjectLook(doc);
+
+	if (!look) {
+		const next: CaptionSettings = { ...stored, ...patch };
+		next.insetY = clamp(next.insetY, 0, CAPTION_INSET_Y_MAX);
+		next.insetX = clamp(next.insetX, 0, CAPTION_INSET_X_MAX);
+		next.backgroundOpacity = clamp(
+			next.backgroundOpacity,
+			CAPTION_PLATE_OPACITY_MIN,
+			CAPTION_PLATE_OPACITY_MAX,
+		);
+		return withStoredBlob(doc, next);
+	}
+
+	const parts = splitPatchForLook(patch);
+	const written = withStoredBlob(doc, { ...stored, ...parts.stored });
+	const ownsLook = [parts.subtitle, parts.lines, parts.placement].some(
+		(part) => Object.keys(part).length > 0,
 	);
+	if (!ownsLook) return written;
 	return {
-		...doc,
-		legacyEditor: {
-			...(legacyBlob(doc) ?? {}),
-			captions: next,
-		} as Record<string, unknown>,
+		...written,
+		project: {
+			...written.project,
+			look: applyLookPatch(look, parts, lookKindForAspect(aspectValue)),
+		},
 	};
 }
 

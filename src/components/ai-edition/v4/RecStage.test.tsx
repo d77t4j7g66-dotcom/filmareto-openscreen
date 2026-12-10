@@ -45,10 +45,14 @@ vi.mock("@/hooks/useMicrophoneDevices", () => ({
 	},
 }));
 
+const cameraDevicesHook = vi.hoisted(() => ({
+	devices: [] as Array<{ deviceId: string; label: string; groupId: string }>,
+	selectedDeviceId: "",
+}));
 vi.mock("@/hooks/useCameraDevices", () => ({
 	useCameraDevices: () => ({
-		devices: [],
-		selectedDeviceId: "",
+		devices: cameraDevicesHook.devices,
+		selectedDeviceId: cameraDevicesHook.selectedDeviceId,
 		setSelectedDeviceId: vi.fn(),
 		isLoading: false,
 		error: null,
@@ -63,11 +67,11 @@ vi.mock("@/hooks/useAudioLevelMeter", () => ({
 	},
 }));
 
-const cameraPreview = vi.hoisted(() => ({ call: vi.fn() }));
+const cameraPreview = vi.hoisted(() => ({ call: vi.fn(), stream: null as object | null }));
 vi.mock("@/hooks/useCameraPreviewStream", () => ({
 	useCameraPreviewStream: (options: unknown) => {
 		cameraPreview.call(options);
-		return { stream: null, error: null };
+		return { stream: cameraPreview.stream, error: null };
 	},
 }));
 
@@ -169,6 +173,8 @@ describe("RecStage controls", () => {
 		vi.clearAllMocks();
 		recordingPrefsListeners = [];
 		selectedSourceListeners = [];
+		cameraDevicesHook.devices = [];
+		cameraDevicesHook.selectedDeviceId = "";
 		microphoneHook.value = {
 			devices: [],
 			selectedDeviceId: "default",
@@ -178,6 +184,7 @@ describe("RecStage controls", () => {
 			error: null,
 		};
 		editableCursor.available = true;
+		cameraPreview.stream = null;
 		vi.stubGlobal("ResizeObserver", StubResizeObserver);
 	});
 
@@ -670,6 +677,173 @@ describe("RecStage controls", () => {
 		unmount();
 		expect(recordingPrefsListeners).toEqual([]);
 		expect(selectedSourceListeners).toEqual([]);
+	});
+
+	describe("camera preview shape", () => {
+		/** The frame and the camera picture in it, once the stage has its prefs. */
+		async function renderWithCamera() {
+			cameraPreview.stream = {};
+			stubRecordingPrefs({ micEnabled: false, camEnabled: true });
+			const view = renderRecStage();
+			const video = (await waitFor(() => {
+				const found = view.container.querySelector("video");
+				expect(found).not.toBeNull();
+				return found;
+			})) as HTMLVideoElement;
+			return { video, frame: video.parentElement as HTMLElement };
+		}
+
+		function deliver(video: HTMLVideoElement, width: number, height: number) {
+			Object.defineProperty(video, "videoWidth", { configurable: true, value: width });
+			Object.defineProperty(video, "videoHeight", { configurable: true, value: height });
+			act(() => {
+				video.dispatchEvent(new Event("loadedmetadata"));
+			});
+		}
+
+		it("takes a portrait camera's shape on the frame and shows the picture whole", async () => {
+			const { video, frame } = await renderWithCamera();
+			expect(frame.style.getPropertyValue("--cam-aspect")).toBe("");
+			expect(video.className).not.toContain("recCameraVideoPortrait");
+
+			deliver(video, 1080, 1920);
+
+			expect(frame.style.getPropertyValue("--cam-aspect")).toBe("0.5625");
+			expect(video.className).toContain("recCameraVideoPortrait");
+		});
+
+		it("takes a landscape camera's shape on the frame and keeps covering", async () => {
+			const { video, frame } = await renderWithCamera();
+
+			deliver(video, 1920, 1080);
+
+			expect(Number(frame.style.getPropertyValue("--cam-aspect"))).toBeCloseTo(16 / 9, 10);
+			expect(video.className).not.toContain("recCameraVideoPortrait");
+		});
+
+		it("leaves the frame on its own 16:9 while there is no camera picture", async () => {
+			stubRecordingPrefs({ micEnabled: false, camEnabled: false });
+			const view = renderRecStage();
+			await screen.findByText("rec.systemAudio");
+
+			expect(view.container.querySelector("video")).toBeNull();
+			const frame = screen.getByText("rec.turnOnCameraHint").closest("div")
+				?.parentElement as HTMLElement;
+			expect(frame.className).toContain("recPreviewFrame");
+			expect(frame.style.getPropertyValue("--cam-aspect")).toBe("");
+		});
+	});
+
+	describe("camera rotation", () => {
+		/** The stage with its camera on, on a system that can (or cannot) draw a turned camera. */
+		async function renderTurnable(prefs: Record<string, unknown>, platform = "darwin") {
+			cameraPreview.stream = {};
+			const stubs = stubRecordingPrefs({ micEnabled: false, camEnabled: true, ...prefs });
+			Object.assign(window.electronAPI as object, { getPlatform: () => platform });
+			const view = renderRecStage();
+			const video = (await waitFor(() => {
+				const found = view.container.querySelector("video");
+				expect(found).not.toBeNull();
+				return found;
+			})) as HTMLVideoElement;
+			return { ...stubs, view, video, frame: video.parentElement as HTMLElement };
+		}
+
+		function deliver(video: HTMLVideoElement, width: number, height: number) {
+			Object.defineProperty(video, "videoWidth", { configurable: true, value: width });
+			Object.defineProperty(video, "videoHeight", { configurable: true, value: height });
+			act(() => {
+				video.dispatchEvent(new Event("loadedmetadata"));
+			});
+		}
+
+		it("shows the camera's stored turn, and turns the preview with it", async () => {
+			const { video, frame } = await renderTurnable({ camRotation: 90 });
+			expect(await screen.findByTestId("rec-camera-rotation-angle")).toHaveTextContent("90°");
+			expect(video.style.getPropertyValue("--cam-turn")).toBe("90deg");
+			expect(video.className).toContain("recCameraVideoQuarter");
+			expect(frame.className).toContain("recPreviewFrameQuarter");
+
+			// A sideways picture (1920x1080) turned a quarter is a portrait one: the frame takes that.
+			deliver(video, 1920, 1080);
+			expect(frame.style.getPropertyValue("--cam-aspect")).toBe("0.5625");
+			expect(video.className).toContain("recCameraVideoPortrait");
+		});
+
+		it("does not turn the preview of a camera that is not turned", async () => {
+			const { video, frame } = await renderTurnable({});
+			expect(await screen.findByTestId("rec-camera-rotation-angle")).toHaveTextContent("0°");
+			expect(video.style.getPropertyValue("--cam-turn")).toBe("0deg");
+			expect(video.className).not.toContain("recCameraVideoQuarter");
+			expect(frame.className).not.toContain("recPreviewFrameQuarter");
+		});
+
+		// The preview is a mirror (`scaleX(-1) rotate(--cam-turn)`): a stored turn shows the other
+		// way round on it, so "Turn right" stores a turn to the left and the picture turns the way
+		// the arrow points. The readout shows what is stored, the turn that makes the file upright.
+		it("turns the mirrored preview the way each arrow points, and keeps the new turn", async () => {
+			const { setRecordingPrefs, video } = await renderTurnable({ camRotation: 0 });
+			fireEvent.click(await screen.findByTestId("rec-camera-rotate-right"));
+
+			expect(setRecordingPrefs).toHaveBeenLastCalledWith({ camRotation: 270 });
+			expect(screen.getByTestId("rec-camera-rotation-angle")).toHaveTextContent("270°");
+			expect(video.style.getPropertyValue("--cam-turn")).toBe("270deg");
+
+			fireEvent.click(screen.getByTestId("rec-camera-rotate-left"));
+			fireEvent.click(screen.getByTestId("rec-camera-rotate-left"));
+			expect(setRecordingPrefs).toHaveBeenLastCalledWith({ camRotation: 90 });
+			expect(screen.getByTestId("rec-camera-rotation-angle")).toHaveTextContent("90°");
+		});
+
+		it("names the camera with the turn when the camera is only the listing's default", async () => {
+			cameraDevicesHook.devices = [{ deviceId: "cam-1", label: "Sony ZV-E10", groupId: "g" }];
+			cameraDevicesHook.selectedDeviceId = "cam-1";
+			const { setRecordingPrefs } = await renderTurnable({ camDeviceName: null });
+			fireEvent.click(await screen.findByTestId("rec-camera-rotate-right"));
+
+			expect(setRecordingPrefs).toHaveBeenLastCalledWith({
+				camRotation: 270,
+				camDeviceName: "Sony ZV-E10",
+			});
+		});
+
+		it("takes the turn of whichever camera is chosen when another window saves it", async () => {
+			await renderTurnable({ camRotation: 90 });
+			await screen.findByTestId("rec-camera-rotation-angle");
+
+			act(() => {
+				for (const listener of recordingPrefsListeners) {
+					listener({
+						micEnabled: false,
+						camEnabled: true,
+						camDeviceName: "FaceTime HD Camera",
+						camRotation: 0,
+					} as RecordingPrefs);
+				}
+			});
+
+			expect(screen.getByTestId("rec-camera-rotation-angle")).toHaveTextContent("0°");
+		});
+
+		it("says rotation is not supported, and does not turn, where a turned camera cannot be shown", async () => {
+			const { video, frame } = await renderTurnable({ camRotation: 90 }, "win32");
+
+			expect(await screen.findByText("studio.cameraRotationUnsupported")).toBeInTheDocument();
+			expect(screen.queryByTestId("rec-camera-rotate-right")).toBeNull();
+			expect(screen.queryByTestId("rec-camera-rotation-angle")).toBeNull();
+			expect(video.style.getPropertyValue("--cam-turn")).toBe("0deg");
+			expect(frame.className).not.toContain("recPreviewFrameQuarter");
+		});
+
+		it("offers no control while the camera is off", async () => {
+			stubRecordingPrefs({ micEnabled: false, camEnabled: false });
+			Object.assign(window.electronAPI as object, { getPlatform: () => "darwin" });
+			renderRecStage();
+			await screen.findByText("rec.systemAudio");
+
+			expect(screen.queryByTestId("rec-camera-rotate-right")).toBeNull();
+			expect(screen.queryByText("studio.cameraRotationUnsupported")).toBeNull();
+		});
 	});
 
 	describe("recordings folder", () => {

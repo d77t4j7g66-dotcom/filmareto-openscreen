@@ -43,6 +43,7 @@ import { buildNativeClipList, buildSceneDescription } from "../../src/native/sce
 import { runDocumentTool } from "../ai-edition/deep-agent/service";
 import type { DocumentService } from "../ai-edition/document-service";
 import type { RunnerHandlers } from "../cli/runnerHost";
+import { type GraphicsRenderer, registerGraphicTools } from "./graphic-tools";
 import type { OpenedVideo } from "./hidden-video";
 import {
 	MCP_EDITS_SETTING,
@@ -120,6 +121,8 @@ export interface MediaToolDeps {
 		frames: number[],
 		maxWidth: number,
 	): Promise<Array<{ index: number; width: number; height: number; jpeg: Buffer }> | null>;
+	/** The motion graphics' renders: listGraphics, addGraphic and the rest come with it. */
+	graphics?: GraphicsRenderer;
 	/** The pointer samples recorded with a video; empty when there are none. */
 	readCursor(videoPath: string): Promise<CursorTelemetryPoint[]>;
 	/** The document tools' runner: a fresh project's checkpoint and every edit go through it. */
@@ -607,6 +610,8 @@ export function createMediaTools(deps: MediaToolDeps): MediaTools {
 	}
 
 	function register(server: McpServer): void {
+		if (deps.graphics)
+			registerGraphicTools(server, { graphics: deps.graphics, runTool: deps.runTool });
 		server.registerTool(
 			"listSources",
 			{

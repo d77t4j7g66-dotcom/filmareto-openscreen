@@ -3084,7 +3084,12 @@ impl Compositor {
                         // exactement la sémantique CSS.
                         background: parse_hex(&text.background_color).unwrap_or([0.0, 0.0, 0.0, 0.0]),
                         font_size_px: text.font_size_rel * anchor_h_px,
-                        font_family: text.font_family.clone(),
+                        // Not shipped: the fallback the text asks for, if any (`drawn_family`).
+                        font_family: crate::text_fonts::drawn_family(
+                            &text.font_family,
+                            text.font_fallback.as_deref(),
+                        )
+                        .to_owned(),
                         bold: text.font_weight == "bold",
                         italic: text.font_style == "italic",
                         underline: text.text_decoration == "underline",

@@ -4,6 +4,7 @@ import { toast } from "sonner";
 import { useScopedT } from "@/contexts/I18nContext";
 import { mixAudioTracks, nativeMicrophoneGain } from "@/lib/audioMix";
 import { canTurnCameraOn } from "@/lib/cameraAvailability";
+import { type QuarterTurns, quarterTurnsFrom, sessionWithCameraRotation } from "@/lib/camRotation";
 import { shouldRecordMicrophone } from "@/lib/microphoneAvailability";
 import {
 	type NativeLinuxRecordingRequest,
@@ -21,11 +22,12 @@ import {
 } from "@/lib/nativeWindowsRecording";
 import type { CursorCaptureMode, RecordedVideoAssetInput } from "@/lib/recordingSession";
 import { loadUserPreferences, saveUserPreferences } from "@/lib/userPreferences";
-import { canRecordMicrophone } from "@/utils/platformUtils";
+import { canRecordMicrophone, canRotateCamera } from "@/utils/platformUtils";
 import { createRecorderHandle, type RecorderHandle } from "./recorderHandle";
 import { useNativeCameraClaimed } from "./useNativeCameraClaimed";
 import {
 	DEFAULT_WEBCAM_QUALITY,
+	fitPortraitCamera,
 	WEBCAM_TARGET_FRAME_RATE,
 	type WebcamQualityId,
 	webcamBitrateForStream,
@@ -111,6 +113,13 @@ type UseScreenRecorderReturn = {
 	setWebcamDeviceId: (deviceId: string | undefined) => void;
 	webcamQuality: WebcamQualityId;
 	setWebcamQuality: (quality: WebcamQualityId) => void;
+	/**
+	 * The turn the chosen camera needs to be upright, in clockwise quarter turns: 0 where the
+	 * camera cannot be turned (`canRotateCamera`), whatever is stored. It belongs to the camera
+	 * (`camRotation` in the recording prefs is per camera name), so a camera change brings its own.
+	 */
+	webcamRotation: QuarterTurns;
+	setWebcamRotation: (rotation: QuarterTurns) => void;
 	webcamDeviceName: string | undefined;
 	setWebcamDeviceName: (deviceName: string | undefined) => void;
 	systemAudioEnabled: boolean;
@@ -270,6 +279,17 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 	const [microphoneDeviceName, setMicrophoneDeviceName] = useState<string | undefined>(undefined);
 	const [webcamDeviceId, setWebcamDeviceId] = useState<string | undefined>(undefined);
 	const [webcamQuality, setWebcamQuality] = useState<WebcamQualityId>(DEFAULT_WEBCAM_QUALITY);
+	const [storedWebcamRotation, setWebcamRotation] = useState<QuarterTurns>(0);
+	const webcamRotation = canRotateCamera() ? storedWebcamRotation : 0;
+	// The camera is asked for the format IT delivers, whatever the turn: a camera on its side still
+	// sends landscape frames, and the turn is applied on top of them. The turn never asks for
+	// `portrait`: only a camera that delivers portrait frames is (`fitPortraitCamera`).
+	// The live turn, and the one the running take began with. The finalizers read the second: they
+	// have to stay referentially stable (see `tRef`), and the Rec stage has no lock, so a turn
+	// saved during a take must not stamp a picture that was recorded the other way.
+	const webcamRotationRef = useRef<QuarterTurns>(0);
+	webcamRotationRef.current = webcamRotation;
+	const takeRotationRef = useRef<QuarterTurns>(0);
 	const [webcamDeviceName, setWebcamDeviceName] = useState<string | undefined>(undefined);
 	const [systemAudioEnabled, setSystemAudioEnabled] = useState(false);
 	const [webcamEnabled, setWebcamEnabledState] = useState(false);
@@ -295,6 +315,7 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 			camDeviceId?: string | null;
 			camDeviceName?: string | null;
 			camQuality?: WebcamQualityId | null;
+			camRotation?: number | null;
 			systemAudioEnabled: boolean;
 			cursorCaptureMode: CursorCaptureMode;
 			micGainDb?: number;
@@ -315,6 +336,7 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 				setWebcamDeviceName(prefs.camDeviceName ?? undefined);
 			}
 			setWebcamQuality(webcamQualityFrom(prefs.camQuality));
+			setWebcamRotation(quarterTurnsFrom(prefs.camRotation));
 			setSystemAudioEnabled(prefs.systemAudioEnabled);
 			setCursorCaptureMode(prefs.cursorCaptureMode);
 			setRecordingPrefsLoaded(true);
@@ -512,6 +534,9 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 					audio: false,
 					video: webcamVideoConstraints(webcamDeviceId, webcamQuality),
 				});
+				// A camera that only delivers portrait frames is asked again for the preset's upright
+				// size (what it can deliver, not the user's turn); a landscape one is left as it opened.
+				await fitPortraitCamera(stream, webcamQuality);
 
 				if (cancelled || thisAcquireId !== webcamAcquireId.current) {
 					stream.getTracks().forEach((track) => {
@@ -679,7 +704,9 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 					storeSucceeded = true;
 
 					if (result.session) {
-						await window.electronAPI.setCurrentRecordingSession(result.session);
+						await window.electronAPI.setCurrentRecordingSession(
+							sessionWithCameraRotation(result.session, "camera", takeRotationRef.current),
+						);
 					} else if (result.path) {
 						await window.electronAPI.setCurrentVideoPath(result.path);
 					}
@@ -873,7 +900,9 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 
 				clearNativeRecordingState();
 				if (result.session) {
-					await window.electronAPI.setCurrentRecordingSession(result.session);
+					await window.electronAPI.setCurrentRecordingSession(
+						sessionWithCameraRotation(result.session, "camera", takeRotationRef.current),
+					);
 				} else if (result.path) {
 					await window.electronAPI.setCurrentVideoPath(result.path);
 				}
@@ -1896,6 +1925,8 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 	) => {
 		const platform = window.electronAPI.getPlatform();
 		const browserCursorCaptureMode = effectiveBrowserCursorMode(platform, cursorCaptureMode);
+		// The turn this take is recorded with, stamped on it when it ends.
+		takeRotationRef.current = webcamRotationRef.current;
 
 		try {
 			if (!isCountdownRunActive(countdownRunToken)) {
@@ -2594,6 +2625,8 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 		setWebcamDeviceId,
 		webcamQuality,
 		setWebcamQuality,
+		webcamRotation,
+		setWebcamRotation,
 		webcamDeviceName,
 		setWebcamDeviceName,
 		systemAudioEnabled,

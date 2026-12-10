@@ -175,6 +175,13 @@ export interface CompositorViewAddon {
 	 *  `--dir` build has none either. */
 	segmentationRuntimeAvailable(): boolean;
 
+	/** Whether the compositor can draw the font `name`: a family the app ships (always), or a font
+	 *  the machine has, asked of CoreText on macOS. Windows and Linux cannot ask the OS and draw
+	 *  the fallback for every family that does not ship in text that carries a fallback (the text
+	 *  of a look does), so such a name answers `false` there.
+	 *  Optional: an older `.node` predates it, and the service then answers `true`. */
+	fontInstalled?(name: string): boolean;
+
 	/** Subject mask for ONE frame, outside any view — the crop thumbnail shows the camera
 	 *  background with it. `rgba` is already at the model's size (256x144 RGBA8); resolves one
 	 *  byte per pixel, 0 = background, 255 = subject. Optional: an older `.node` predates it. */

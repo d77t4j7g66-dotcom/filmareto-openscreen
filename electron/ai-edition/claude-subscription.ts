@@ -35,6 +35,8 @@ export interface ClaudeTurnResult {
 	error?: string;
 	/** Claude Code no longer has the conversation asked for: start it again with the transcript. */
 	resumeLost?: boolean;
+	/** The turn failed because Claude Code is signed out or its login expired: offer the sign-in. */
+	signedOut?: boolean;
 }
 
 /** A GUI app does not get the shell's PATH, so the usual places are tried first. */
@@ -97,11 +99,23 @@ export function claudeSignIn(): void {
 	}
 }
 
+/**
+ * Claude Code's own words when it has no valid login: never signed in, signed out, or a login that
+ * expired ("Failed to authenticate: OAuth session expired", "401 Unauthorized"…).
+ */
+const SIGNED_OUT =
+	/not logged in|please run \/login|invalid api key|authenticat|oauth|session expired|token (has )?expired|unauthori[sz]ed|\b401\b/;
+
+/** Whether Claude failed for want of a valid login, so the user should be offered the sign-in. */
+export function isSignedOutFailure(message: string): boolean {
+	return SIGNED_OUT.test(message.toLowerCase());
+}
+
 /** Claude's failure, in words for the user. */
 export function describeFailure(message: string): string {
 	const low = message.toLowerCase();
-	if (/not logged in|please run \/login|invalid api key|authentication/.test(low)) {
-		return "Claude is not signed in on this Mac. Sign in from the chat panel and try again.";
+	if (isSignedOutFailure(low)) {
+		return "Claude is not signed in on this Mac, or its sign-in expired. Sign in to Claude and try again.";
 	}
 	if (/hit your|usage limit|limit reached|rate.?limit|session limit|weekly limit/.test(low)) {
 		return "Your Claude plan's usage limit is reached. Try again when it resets.";
@@ -110,6 +124,13 @@ export function describeFailure(message: string): string {
 		return "Claude is busy right now. Try again in a moment.";
 	}
 	return message || "Claude did not answer.";
+}
+
+/** The failure for the result: its words, and whether the sign-in is what is missing. */
+function failure(message: string): Pick<ClaudeTurnResult, "error" | "signedOut"> {
+	return isSignedOutFailure(message)
+		? { error: describeFailure(message), signedOut: true }
+		: { error: describeFailure(message) };
 }
 
 const MCP_PREFIX = "mcp__openscreen__";
@@ -155,7 +176,7 @@ export function createStreamReader(events: ClaudeTurnEvents) {
 			return;
 		}
 		if (event.type === "result") {
-			if (event.is_error) result.error = describeFailure(event.result ?? "");
+			if (event.is_error) Object.assign(result, failure(event.result ?? ""));
 			else result.text = event.result ?? "";
 			return;
 		}
@@ -219,13 +240,13 @@ function runClaude(args: string[], input: string, cwd: string, events: ClaudeTur
 		});
 		child.on("error", (error) => {
 			running.delete(child);
-			resolve({ text: "", sessionId: null, error: describeFailure(error.message) });
+			resolve({ text: "", sessionId: null, ...failure(error.message) });
 		});
 		child.on("close", () => {
 			running.delete(child);
 			const result = reader.finish();
 			if (!result.text && !result.error)
-				result.error = describeFailure(stderr.trim().slice(0, 400));
+				Object.assign(result, failure(stderr.trim().slice(0, 400)));
 			resolve(result);
 		});
 		child.stdin.end(input);

@@ -62,6 +62,8 @@ pub struct TextFx {
     pub line_plate: Option<([f32; 4], f32, f32, f32)>,
     /// All the lines in one box instead of one box each.
     pub plate_block: bool,
+    /// An outline on the plate: colour and width in font sizes. Drawn inside the plate's edge.
+    pub plate_stroke: Option<([f32; 4], f32)>,
     /// Line spacing as a multiple of the font's own. 0: the font's own.
     pub leading: f32,
     /// How the whole block arrives: "blur" or "wipe".
@@ -493,6 +495,15 @@ pub fn apply_enter(out: &mut [u8], w: usize, h: usize, kind: &str, elapsed_ms: f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_default_fx_has_no_plate_stroke_and_does_not_move() {
+        let fx = TextFx::default();
+        assert!(fx.plate_stroke.is_none());
+        assert!(!fx.moves());
+        let stroked = TextFx { plate_stroke: Some(([1.0; 4], 0.1)), ..TextFx::default() };
+        assert!(!stroked.moves());
+    }
 
     fn dot(w: usize, h: usize) -> Vec<f32> {
         let mut m = vec![0.0; w * h];

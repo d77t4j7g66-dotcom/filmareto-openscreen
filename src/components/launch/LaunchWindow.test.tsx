@@ -70,6 +70,8 @@ const recorderState = vi.hoisted(() => ({
 		setWebcamDeviceName: vi.fn(),
 		webcamQuality: "2160p",
 		setWebcamQuality: vi.fn(),
+		webcamRotation: 0 as 0 | 90 | 180 | 270,
+		setWebcamRotation: vi.fn(),
 		systemAudioEnabled: false,
 		setSystemAudioEnabled: vi.fn(),
 		cursorCaptureMode: "editable-overlay",
@@ -368,6 +370,9 @@ function resetLaunchMocks() {
 	recorderState.value.setMicrophoneDeviceId.mockClear();
 	recorderState.value.webcamEnabled = false;
 	recorderState.value.setWebcamEnabled.mockClear();
+	recorderState.value.webcamDeviceId = undefined;
+	recorderState.value.webcamRotation = 0;
+	recorderState.value.setWebcamRotation.mockClear();
 	recorderState.value.recordingPrefsLoaded = true;
 	cameraDevicesState.isReady = true;
 	cameraDevicesState.devices = [];
@@ -2002,6 +2007,57 @@ describe("LaunchWindow device settings", () => {
 		fireEvent.click(within(panel).getByTestId("camera-quality-1080p"));
 
 		expect(recorderState.value.setWebcamQuality).not.toHaveBeenCalled();
+		expect(window.electronAPI.setRecordingPrefs).not.toHaveBeenCalled();
+	});
+
+	it("turns the camera from the panel: the recorder takes it and it is kept", async () => {
+		cameraDevicesState.devices = [{ deviceId: "cam-1", label: "Sony ZV-E10" }];
+		renderLaunchWindow();
+
+		fireEvent.click(await screen.findByTestId("launch-device-settings-button"));
+		const panel = await screen.findByTestId("hud-device-settings");
+		// The preview is a mirror: "Turn right" turns it right on screen by storing a turn left.
+		fireEvent.click(within(panel).getByTestId("camera-rotate-right"));
+
+		expect(recorderState.value.setWebcamRotation).toHaveBeenCalledWith(270);
+		expect(window.electronAPI.setRecordingPrefs).toHaveBeenCalledWith({ camRotation: 270 });
+	});
+
+	it("names the camera with its turn when the camera is only the default one", async () => {
+		// The turn is kept per camera name: stored under "no camera" it would be lost when the
+		// name arrives.
+		cameraDevicesState.devices = [{ deviceId: "cam-1", label: "Sony ZV-E10" }];
+		recorderState.value.webcamDeviceId = "cam-1";
+		renderLaunchWindow();
+
+		fireEvent.click(await screen.findByTestId("launch-device-settings-button"));
+		const panel = await screen.findByTestId("hud-device-settings");
+		fireEvent.click(within(panel).getByTestId("camera-rotate-left"));
+
+		expect(window.electronAPI.setRecordingPrefs).toHaveBeenCalledWith({
+			camRotation: 90,
+			camDeviceName: "Sony ZV-E10",
+		});
+	});
+
+	it("shows the turn the recorder has, and keeps the take's camera as it began when a panel is left open", async () => {
+		cameraDevicesState.devices = [{ deviceId: "cam-1", label: "Sony ZV-E10" }];
+		recorderState.value.webcamRotation = 90;
+		const { rerender } = renderLaunchWindow();
+
+		fireEvent.click(await screen.findByTestId("launch-device-settings-button"));
+		const panel = await screen.findByTestId("hud-device-settings");
+		expect(within(panel).getByTestId("camera-rotation-angle")).toHaveTextContent("90°");
+
+		recorderState.value.recording = true;
+		rerender(
+			<TooltipProvider>
+				<LaunchWindow />
+			</TooltipProvider>,
+		);
+		fireEvent.click(within(panel).getByTestId("camera-rotate-right"));
+
+		expect(recorderState.value.setWebcamRotation).not.toHaveBeenCalled();
 		expect(window.electronAPI.setRecordingPrefs).not.toHaveBeenCalled();
 	});
 

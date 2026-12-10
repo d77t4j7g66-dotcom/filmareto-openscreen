@@ -4,10 +4,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { recordingHasCursor } from "@/components/ai-edition/recordedCursorTypes";
 import { I18nProvider } from "@/contexts/I18nContext";
 import { DEFAULT_TEXT_PLATE } from "../annotations/background";
+import { fitTextBox } from "../annotations/placement";
+import { graphic, graphicsDocument } from "../captions/graphics/graphicsDocument.testutil";
+import { resolveAspectRatioValue } from "../document/outputFormat";
 import { type RegionKind, readSpeedRegions } from "../document/timeline";
-import type { AxcutDocument } from "../schema";
+import { builtInLook } from "../looks/catalog";
+import type { Look } from "../looks/model";
+import { withLook } from "../looks/project";
+import type { AxcutDocument, AxcutTranscript } from "../schema";
 import { axcutSchemaVersion, parseDocumentFile } from "../schema";
 import { coalesceRegionsForRuler } from "../timeline/timelineMap";
+import { getEditorSettings } from "./editorSettings";
 import { useProjectStore } from "./projectStore";
 import { clearHistory, redo, undo } from "./undo";
 import { future, past } from "./undoStack";
@@ -26,6 +33,7 @@ const probeVideoDimensionsMock = vi.hoisted(() =>
 );
 const probeAudioDurationMock = vi.hoisted(() => vi.fn().mockResolvedValue(null));
 const toastErrorMock = vi.hoisted(() => vi.fn());
+const toastWarningMock = vi.hoisted(() => vi.fn());
 // Real implementation unless a test forces an answer (the backfill's timeout branch).
 const waitForDocumentSavesMock = vi.hoisted(() => vi.fn());
 
@@ -35,7 +43,9 @@ vi.mock("./projectStore", async (importOriginal) => {
 	return { ...actual, waitForDocumentSaves: waitForDocumentSavesMock };
 });
 
-vi.mock("sonner", () => ({ toast: { error: toastErrorMock } }));
+vi.mock("sonner", () => ({
+	toast: { error: toastErrorMock, warning: toastWarningMock, loading: vi.fn(), dismiss: vi.fn() },
+}));
 
 vi.mock("../timeline/duration", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("../timeline/duration")>();
@@ -436,6 +446,39 @@ describe("useTimeline backfills missing source dimensions on load", () => {
 		expect(probeVideoDimensionsMock).toHaveBeenCalledTimes(2);
 		const saved = useProjectStore.getState().document?.assets.find((a) => a.id === "asset_1");
 		expect(saved?.video).toMatchObject({ width: 1920, height: 1080 });
+	});
+
+	// A camera turned before its size was probed: the probe reads the FILE, and the stored size is
+	// the picture as shown, so the backfill turns what it read (`withCameraRotation`).
+	it("stamps a probed size turned by the rotation the picture already has", async () => {
+		probeVideoDimensionsMock.mockResolvedValue({ width: 1920, height: 1080 });
+		useProjectStore.setState({
+			projectId: "proj_test",
+			document: {
+				...sampleDoc,
+				assets: [
+					{
+						...sampleDoc.assets[0],
+						video: { codec: "unknown", width: 0, height: 0, fps: 0, rotation: 270 },
+						cameraTrack: {
+							sourcePath: "/tmp/cam.mov",
+							startMs: 0,
+							offsetMs: 0,
+							visible: true,
+							rotation: 90,
+						},
+					},
+				],
+			},
+			revision: 1,
+			status: "ready",
+			error: null,
+		});
+		renderTimeline();
+		await waitFor(() => expect(bridgeMocks.save).toHaveBeenCalledTimes(1));
+		const saved = useProjectStore.getState().document?.assets.find((a) => a.id === "asset_1");
+		expect(saved?.video).toMatchObject({ width: 1080, height: 1920, rotation: 270 });
+		expect(saved?.cameraTrack).toMatchObject({ width: 1080, height: 1920, rotation: 90 });
 	});
 
 	it("leaves an asset that already has video dims untouched", async () => {
@@ -843,6 +886,166 @@ describe("useTimeline.addAnnotation", () => {
 		expect([position.x + size.width / 2, position.y + size.height / 2]).toEqual([50, 50]);
 		expect(annotation.style.backgroundColor).toBe(DEFAULT_TEXT_PLATE);
 	});
+
+	it("gives a project with no look Inter 32 on the plate and no fx (pinned before part 4)", async () => {
+		expect(useProjectStore.getState().document?.project.look).toBeUndefined();
+		const { result } = renderTimeline();
+		await act(async () => {
+			await result.current.addAnnotation();
+		});
+		const [annotation] = useProjectStore.getState().document?.annotations ?? [];
+		expect(annotation.style.fontFamily).toBe("Inter");
+		expect(annotation.style.fontSize).toBe(32);
+		expect(annotation.style.backgroundColor).toBe(DEFAULT_TEXT_PLATE);
+		expect("fx" in annotation).toBe(false);
+		expect("fx" in annotation.style).toBe(false);
+		expect("fontFallback" in annotation).toBe(false);
+	});
+
+	it("dresses a new title in the Filmareto look and fits its box with the plate room", async () => {
+		useProjectStore.setState({
+			document: withLook(sampleDoc, builtInLook("filmareto") as Look),
+		});
+		const { result } = renderTimeline();
+		await act(async () => {
+			await result.current.addAnnotation();
+		});
+		const [annotation] = useProjectStore.getState().document?.annotations ?? [];
+		expect(annotation.style).toMatchObject({
+			fontFamily: "Geologica Black",
+			fontSize: 40,
+			backgroundColor: "transparent",
+		});
+		expect((annotation.style.fx as { linePlate: { block: boolean } }).linePlate.block).toBe(true);
+		const doc = useProjectStore.getState().document as AxcutDocument;
+		const fitted = fitTextBox(
+			annotation,
+			resolveAspectRatioValue(doc, getEditorSettings(doc).aspectRatio),
+		);
+		expect(annotation.size.width).toBeCloseTo(fitted.size.width, 6);
+		expect(annotation.size.height).toBeCloseTo(fitted.size.height, 6);
+	});
+
+	it("keeps Inter bold under the Editorial look", async () => {
+		useProjectStore.setState({
+			document: withLook(sampleDoc, builtInLook("editorial") as Look),
+		});
+		const { result } = renderTimeline();
+		await act(async () => {
+			await result.current.addAnnotation();
+		});
+		const [annotation] = useProjectStore.getState().document?.annotations ?? [];
+		expect(annotation.style).toMatchObject({ fontFamily: "Inter", fontWeight: "bold" });
+	});
+});
+
+describe("useTimeline.addKeycaps under a look", () => {
+	const CAPS = [{ startMs: 5000, endMs: 6400, label: "\u2318 K", tokens: ["\u2318", "K"] }];
+	const picture = (token: string, aspect = 1) => ({
+		token,
+		image: { dataUrl: `data:image/png;base64,${token}`, aspect },
+		delayMs: 0,
+	});
+	const planWithParts = (startMs: number, endMs: number) => ({
+		startMs,
+		endMs,
+		label: "Cmd K",
+		tokens: ["Cmd", "+", "K"],
+		parts: [picture("Cmd", 2), picture("+", 0.5), picture("K", 1)],
+	});
+
+	beforeEach(() => {
+		useProjectStore.getState().clear();
+		for (const mock of Object.values(bridgeMocks)) mock.mockReset();
+		bridgeMocks.save.mockImplementation(async (doc: typeof sampleDoc) => ({
+			success: true,
+			document: doc,
+		}));
+	});
+
+	function open(doc: AxcutDocument) {
+		useProjectStore.setState({
+			projectId: "proj_1",
+			document: doc,
+			currentTimeSec: 0,
+			revision: 1,
+			status: "ready",
+			error: null,
+		});
+		return renderTimeline();
+	}
+	const annotationsOf = () =>
+		(useProjectStore.getState().document?.annotations ?? []) as unknown as Array<{
+			type: string;
+			startMs: number;
+			keycapToken?: string;
+			position: { x: number; y: number };
+			size: { width: number; height: number };
+		}>;
+
+	it("puts the pictures on the pill's row, 5.7 % tall, with their token", async () => {
+		const { result } = open(graphicsDocument());
+		await act(async () => {
+			await result.current.addKeycaps([planWithParts(5000, 6400)]);
+		});
+		const caps = annotationsOf();
+		expect(caps).toHaveLength(3);
+		for (const cap of caps) {
+			expect(cap.position.y + cap.size.height / 2).toBeCloseTo(71.09, 1);
+			expect(cap.size.height).toBeCloseTo(5.7, 6);
+		}
+		expect(caps.map((cap) => cap.keycapToken)).toEqual(["Cmd", "+", "K"]);
+		expect(Math.min(...caps.map((cap) => cap.position.x))).toBeGreaterThanOrEqual(6.02);
+		expect(Math.max(...caps.map((cap) => cap.position.x + cap.size.width))).toBeLessThanOrEqual(
+			86.11,
+		);
+	});
+
+	it("lifts them above the subtitle while a pill is on", async () => {
+		const doc = graphicsDocument({
+			graphics: [graphic("sg_1", "w1", "w3", "pill", { text: "P" })],
+		});
+		const { result } = open(doc);
+		await act(async () => {
+			await result.current.addKeycaps([planWithParts(500, 1900)]);
+		});
+		for (const cap of annotationsOf()) {
+			expect(cap.position.y + cap.size.height / 2).toBeCloseTo(52.6, 1);
+		}
+	});
+
+	it("keeps the pill's row for caps that start after the pill", async () => {
+		const doc = graphicsDocument({
+			graphics: [graphic("sg_1", "w1", "w3", "pill", { text: "P" })],
+		});
+		const { result } = open(doc);
+		await act(async () => {
+			await result.current.addKeycaps([planWithParts(5000, 6400)]);
+		});
+		for (const cap of annotationsOf()) {
+			expect(cap.position.y + cap.size.height / 2).toBeCloseTo(71.09, 1);
+		}
+	});
+
+	it("keeps today's place and height on a project with no look", async () => {
+		const { result } = open(graphicsDocument({ look: null }));
+		await act(async () => {
+			await result.current.addKeycaps([planWithParts(5000, 6400)]);
+		});
+		for (const cap of annotationsOf()) {
+			expect(cap.position.y + cap.size.height / 2).toBeCloseTo(86, 6);
+			expect(cap.size.height).toBeCloseTo(6.5, 6);
+		}
+	});
+
+	it("keeps the text caps' place a drawn-less plan always had, no look", async () => {
+		const { result } = open(graphicsDocument({ look: null }));
+		await act(async () => {
+			await result.current.addKeycaps(CAPS);
+		});
+		const [cap] = annotationsOf();
+		expect(cap.position.y + cap.size.height / 2).toBeCloseTo(86);
+	});
 });
 
 describe("useTimeline.addKeycaps", () => {
@@ -1046,6 +1249,103 @@ describe("useTimeline.applySmartCuts", () => {
 		});
 		expect(outcome).toEqual({ cuts: 0, speeds: 0 });
 		expect(bridgeMocks.save).not.toHaveBeenCalled();
+	});
+});
+
+// The edit of a talking head hears the take again and lands that transcript on the document, so
+// the work the user did on the old words goes the way it goes in a transcription: carried by time,
+// and the rest counted and said.
+describe("useTimeline.applyYapping lands a transcript", () => {
+	const wordAt = (id: string, text: string, startSec: number, endSec: number) => ({
+		id,
+		segmentId: "seg",
+		text,
+		startSec,
+		endSec,
+	});
+	const transcriptOf = (words: ReturnType<typeof wordAt>[]): AxcutTranscript => ({
+		assetId: "asset_1",
+		language: "en",
+		segments: [
+			{
+				id: "seg",
+				kind: "speech",
+				startSec: 0,
+				endSec: 10,
+				text: words.map((w) => w.text).join(" "),
+				wordIds: words.map((w) => w.id),
+			},
+		],
+		words,
+	});
+	const plan = { cuts: [], zooms: [], stats: { cutSec: 0, badPieces: 0, pieces: 0 } };
+	const yap = (transcript: AxcutTranscript) => [
+		{ assetId: "asset_1", plan, face: null, talkingHeadOnly: false, transcript },
+	];
+
+	beforeEach(() => {
+		useProjectStore.getState().clear();
+		for (const mock of Object.values(bridgeMocks)) mock.mockReset();
+		bridgeMocks.save.mockImplementation(async (doc: typeof sampleDoc) => ({
+			success: true,
+			document: doc,
+		}));
+		// One word the user fixed, and one he cut after.
+		const heard = transcriptOf([wordAt("w1", "OpenScreen", 3, 4), wordAt("w2", "now", 5, 6)]);
+		const edited = {
+			...heard,
+			words: heard.words.map((word) =>
+				word.id === "w1"
+					? { ...word, text: "OpenScreenApp", originalText: "OpenScreen", source: "user" as const }
+					: { ...word, caption: { breakAfter: true as const } },
+			),
+		};
+		useProjectStore.setState({
+			projectId: "proj_test",
+			document: { ...sampleDoc, transcripts: [edited] },
+			currentTimeSec: 0,
+			revision: 1,
+			status: "ready",
+			error: null,
+		});
+	});
+
+	afterEach(() => {
+		vi.clearAllMocks();
+	});
+
+	it("warns, with the count, when what the user did found no word to land on", async () => {
+		const { result } = renderTimeline();
+		// The new run heard both words elsewhere: a fix and a cut are lost.
+		const moved = transcriptOf([wordAt("n1", "Open", 20, 21), wordAt("n2", "then", 22, 23)]);
+		await act(async () => {
+			await result.current.applyYapping(yap(moved));
+		});
+		expect(toastWarningMock).toHaveBeenCalledTimes(1);
+		expect(toastWarningMock).toHaveBeenCalledWith(
+			"2 caption edits could not be kept after transcribing again",
+		);
+	});
+
+	it("says nothing when every edit found its word", async () => {
+		const { result } = renderTimeline();
+		const same = transcriptOf([wordAt("n1", "OpenScreen", 3, 4), wordAt("n2", "now", 5, 6)]);
+		await act(async () => {
+			await result.current.applyYapping(yap(same));
+		});
+		expect(toastWarningMock).not.toHaveBeenCalled();
+		const words = useProjectStore.getState().document?.transcripts[0]?.words ?? [];
+		expect(words.map((w) => w.text)).toEqual(["OpenScreenApp", "now"]);
+	});
+
+	it("says nothing when the edit is not saved", async () => {
+		bridgeMocks.save.mockResolvedValue({ success: false, error: "disk full" });
+		const { result } = renderTimeline();
+		const moved = transcriptOf([wordAt("n1", "Open", 20, 21), wordAt("n2", "then", 22, 23)]);
+		await act(async () => {
+			await result.current.applyYapping(yap(moved));
+		});
+		expect(toastWarningMock).not.toHaveBeenCalled();
 	});
 });
 
@@ -3241,7 +3541,7 @@ describe("useTimeline face track", () => {
 		renderTimeline();
 		await waitFor(() => expect(faceTrackOf()).toEqual([point]));
 		expect(findFaceTrack).toHaveBeenCalledTimes(1);
-		expect(findFaceTrack).toHaveBeenCalledWith("/tmp/recording-7.mov", 30, 0);
+		expect(findFaceTrack).toHaveBeenCalledWith("/tmp/recording-7.mov", 30, 0, 0);
 	});
 
 	it("looks in a screen take's camera file, shifted by the camera's offset", async () => {
@@ -3258,7 +3558,7 @@ describe("useTimeline face track", () => {
 		});
 		renderTimeline();
 		await waitFor(() => expect(faceTrackOf()).toBeNull());
-		expect(findFaceTrack).toHaveBeenCalledWith("/tmp/recording-7-webcam.mov", 31.5, -1.5);
+		expect(findFaceTrack).toHaveBeenCalledWith("/tmp/recording-7-webcam.mov", 31.5, -1.5, 0);
 	});
 
 	it("writes nothing when the look could not be made", async () => {
@@ -3319,6 +3619,314 @@ describe("useTimeline face track", () => {
 		});
 		await waitFor(() => expect(faceTrackOf()).toEqual([point]));
 		expect(findFaceTrack).toHaveBeenCalledTimes(2);
+	});
+});
+
+describe("useTimeline face detection follows the camera's rotation", () => {
+	const upright = { t: 1, x: 0.4, y: 0.3 };
+	const turned = { t: 1, x: 0.7, y: 0.2 };
+	const asset0 = sampleDoc.assets[0];
+	const doc = () => useProjectStore.getState().document as AxcutDocument;
+	const faceTrackOf = () => doc().assets[0].faceTrack;
+	const seed = (asset: Record<string, unknown>) =>
+		useProjectStore.setState({
+			projectId: "proj_test",
+			document: { ...sampleDoc, assets: [{ ...asset0, ...asset } as AxcutDocument["assets"][0]] },
+			revision: 1,
+			status: "ready",
+			error: null,
+		});
+	const findFaceTrack = vi.fn();
+	const findFace = vi.fn();
+	const camera = {
+		sourcePath: "/tmp/screen-cam.mov",
+		startMs: 0,
+		offsetMs: 0,
+		visible: true,
+		width: 1920,
+		height: 1080,
+	};
+
+	beforeEach(() => {
+		useProjectStore.getState().clear();
+		clearHistory();
+		cursorDataMock.mockRejectedValue(new Error("not read"));
+		for (const mock of Object.values(bridgeMocks)) mock.mockReset();
+		bridgeMocks.save.mockImplementation(async (d: typeof sampleDoc) => ({
+			success: true,
+			document: d,
+		}));
+		findFaceTrack.mockReset();
+		findFace.mockReset();
+		Object.defineProperty(window, "electronAPI", {
+			configurable: true,
+			value: { findFaceTrack, findFace },
+		});
+	});
+
+	it("looks at a rotated take's own picture with its rotation", async () => {
+		findFaceTrack.mockResolvedValue([turned]);
+		seed({
+			originalPath: "/tmp/recording-7.mov",
+			face: null,
+			video: { codec: "unknown", width: 1080, height: 1920, fps: 0, rotation: 90 },
+		});
+		renderTimeline();
+		await waitFor(() => expect(faceTrackOf()).toEqual([turned]));
+		expect(findFaceTrack).toHaveBeenCalledWith("/tmp/recording-7.mov", 30, 0, 90);
+	});
+
+	it("looks in a rotated camera file with the camera's rotation, not the take's", async () => {
+		findFaceTrack.mockResolvedValue([turned]);
+		seed({
+			video: { codec: "unknown", width: 1920, height: 1080, fps: 0, rotation: 180 },
+			cameraTrack: { ...camera, width: 1080, height: 1920, rotation: 270 },
+		});
+		renderTimeline();
+		await waitFor(() => expect(faceTrackOf()).toEqual([turned]));
+		expect(findFaceTrack).toHaveBeenCalledWith("/tmp/screen-cam.mov", 30, 0, 270);
+	});
+
+	it("turning a camera drops the old track and looks again at the new rotation", async () => {
+		findFaceTrack.mockResolvedValueOnce([upright]);
+		seed({ cameraTrack: camera, face: { x: 0.4, y: 0.3 } });
+		const { result } = renderTimeline();
+		await waitFor(() => expect(faceTrackOf()).toEqual([upright]));
+		expect(findFaceTrack).toHaveBeenCalledTimes(1);
+		expect(findFaceTrack).toHaveBeenLastCalledWith("/tmp/screen-cam.mov", 30, 0, 0);
+
+		// The second look is held open, so a track put back in the old orientation would show.
+		let land: (track: unknown) => void = () => undefined;
+		findFaceTrack.mockImplementationOnce(
+			() =>
+				new Promise((resolve) => {
+					land = resolve;
+				}),
+		);
+		await act(async () => {
+			await result.current.setCameraRotation("asset_1", "camera", 90);
+		});
+		await waitFor(() => expect(findFaceTrack).toHaveBeenCalledTimes(2));
+		expect(findFaceTrack).toHaveBeenLastCalledWith("/tmp/screen-cam.mov", 30, 0, 90);
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		// Neither the old orientation's track nor a stale restore: nothing until the new look lands.
+		expect(faceTrackOf()).toBeUndefined();
+		await act(async () => {
+			land([turned]);
+		});
+		await waitFor(() => expect(faceTrackOf()).toEqual([turned]));
+		expect(findFaceTrack).toHaveBeenCalledTimes(2);
+	});
+
+	it("turning a take's own picture does the same for the head track", async () => {
+		findFaceTrack.mockResolvedValueOnce([upright]).mockResolvedValueOnce([turned]);
+		seed({ originalPath: "/tmp/recording-7.mov", face: null });
+		const { result } = renderTimeline();
+		await waitFor(() => expect(faceTrackOf()).toEqual([upright]));
+		await act(async () => {
+			await result.current.setCameraRotation("asset_1", "main", 90);
+		});
+		await waitFor(() => expect(faceTrackOf()).toEqual([turned]));
+		expect(findFaceTrack).toHaveBeenCalledTimes(2);
+		expect(findFaceTrack).toHaveBeenLastCalledWith("/tmp/recording-7.mov", 30, 0, 90);
+	});
+
+	it("an undo back to a rotation puts that rotation's track back without a new look", async () => {
+		findFaceTrack.mockResolvedValueOnce([upright]).mockResolvedValueOnce([turned]);
+		seed({ cameraTrack: camera, face: { x: 0.4, y: 0.3 } });
+		const { result } = renderTimeline();
+		await waitFor(() => expect(faceTrackOf()).toEqual([upright]));
+		await act(async () => {
+			await result.current.setCameraRotation("asset_1", "camera", 90);
+		});
+		await waitFor(() => expect(faceTrackOf()).toEqual([turned]));
+		act(() => {
+			expect(undo()).toBe(true);
+		});
+		await waitFor(() => expect(faceTrackOf()).toEqual([upright]));
+		expect(findFaceTrack).toHaveBeenCalledTimes(2);
+	});
+
+	it("a look that lands after the camera was turned again is not written", async () => {
+		let land: (track: unknown) => void = () => undefined;
+		findFaceTrack.mockImplementationOnce(
+			() =>
+				new Promise((resolve) => {
+					land = resolve;
+				}),
+		);
+		findFaceTrack.mockResolvedValue([turned]);
+		seed({ cameraTrack: camera, face: { x: 0.4, y: 0.3 } });
+		const { result } = renderTimeline();
+		await waitFor(() => expect(findFaceTrack).toHaveBeenCalledTimes(1));
+		await act(async () => {
+			await result.current.setCameraRotation("asset_1", "camera", 90);
+		});
+		await act(async () => {
+			land([upright]);
+		});
+		await waitFor(() => expect(faceTrackOf()).toEqual([turned]));
+		expect(findFaceTrack).toHaveBeenLastCalledWith("/tmp/screen-cam.mov", 30, 0, 90);
+	});
+
+	it("a put-back still waiting when the camera is turned again is dropped, and the new rotation is looked at", async () => {
+		const faceLooks: Array<(track: unknown) => void> = [];
+		findFaceTrack
+			.mockResolvedValueOnce([upright]) // rotation 0
+			.mockResolvedValueOnce(undefined) // rotation 90: could not look, nothing is cached for it
+			.mockImplementation(
+				() =>
+					new Promise((resolve) => {
+						faceLooks.push(resolve);
+					}),
+			);
+		seed({ cameraTrack: camera, face: { x: 0.4, y: 0.3 } });
+		const { result } = renderTimeline();
+		await waitFor(() => expect(faceTrackOf()).toEqual([upright]));
+		await act(async () => {
+			await result.current.setCameraRotation("asset_1", "camera", 90);
+		});
+		await waitFor(() => expect(findFaceTrack).toHaveBeenCalledTimes(2));
+
+		// Back to 0: the rotation-0 track is put back from the cache, but the put-back is held.
+		let release: (outcome: "idle") => void = () => undefined;
+		waitForDocumentSavesMock.mockImplementationOnce(
+			() =>
+				new Promise((resolve) => {
+					release = resolve as typeof release;
+				}),
+		);
+		await act(async () => {
+			await result.current.setCameraRotation("asset_1", "camera", 0);
+		});
+		await waitFor(() => expect(waitForDocumentSavesMock).toHaveBeenCalled());
+		expect(faceTrackOf()).toBeUndefined();
+
+		// Turned again while it waits: this look is held open too.
+		await act(async () => {
+			await result.current.setCameraRotation("asset_1", "camera", 180);
+		});
+		await waitFor(() => expect(findFaceTrack).toHaveBeenCalledTimes(3));
+		expect(findFaceTrack).toHaveBeenLastCalledWith("/tmp/screen-cam.mov", 30, 0, 180);
+
+		// The put-back is released first: the rotation-0 track must not be installed on a 180 picture.
+		await act(async () => {
+			release("idle");
+		});
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		expect(faceTrackOf()).toBeUndefined();
+
+		await act(async () => {
+			faceLooks[0]([turned]);
+		});
+		await waitFor(() => expect(faceTrackOf()).toEqual([turned]));
+		expect(findFaceTrack).toHaveBeenCalledTimes(3);
+	});
+
+	it("looks for a take's first face at its rotation", async () => {
+		findFace.mockResolvedValue({ x: 0.5, y: 0.3, h: 0.2 });
+		findFaceTrack.mockResolvedValue(undefined);
+		seed({
+			originalPath: "/tmp/me-talking.mp4",
+			video: { codec: "unknown", width: 1080, height: 1920, fps: 0, rotation: 90 },
+		});
+		renderTimeline();
+		await waitFor(() => expect(doc().assets[0].face).toEqual({ x: 0.5, y: 0.3, h: 0.2 }));
+		expect(findFace).toHaveBeenCalledWith("/tmp/me-talking.mp4", 30, 90);
+	});
+
+	it("writes null for a take's first look that finds no face", async () => {
+		findFace.mockResolvedValue(null);
+		findFaceTrack.mockResolvedValue(undefined);
+		seed({ originalPath: "/tmp/me-talking.mp4" });
+		renderTimeline();
+		await waitFor(() => expect(doc().assets[0].face).toBeNull());
+	});
+
+	it("does not look again for a face that is there while the rotation stays", async () => {
+		findFaceTrack.mockResolvedValue(undefined);
+		seed({ originalPath: "/tmp/me-talking.mp4", face: { x: 0.5, y: 0.3 } });
+		renderTimeline();
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		expect(findFace).not.toHaveBeenCalled();
+	});
+
+	describe("the eye line of a camera take that is turned", () => {
+		const faces: unknown[] = [];
+		let unsubscribe = () => undefined;
+		beforeEach(() => {
+			faces.length = 0;
+			findFaceTrack.mockResolvedValue(undefined);
+			seed({ originalPath: "/tmp/me-talking.mp4", face: { x: 0.5, y: 0.3 } });
+			unsubscribe = useProjectStore.subscribe((state) => {
+				faces.push(state.document?.assets[0]?.face);
+			});
+		});
+		afterEach(() => unsubscribe());
+
+		it("is looked for again on the upright picture and written over, never unset", async () => {
+			findFace.mockResolvedValue({ x: 0.2, y: 0.6, h: 0.1 });
+			const { result } = renderTimeline();
+			await act(async () => {
+				await result.current.setCameraRotation("asset_1", "main", 90);
+			});
+			await waitFor(() => expect(doc().assets[0].face).toEqual({ x: 0.2, y: 0.6, h: 0.1 }));
+			expect(findFace).toHaveBeenCalledTimes(1);
+			expect(findFace).toHaveBeenCalledWith("/tmp/me-talking.mp4", 30, 90);
+			expect(faces.length).toBeGreaterThan(0);
+			expect(faces).not.toContain(undefined);
+		});
+
+		// `findFace` answers null both for "no face" and for a look that failed (no helper, a
+		// picture that could not be read): the eye line the turn carried over is kept, not wiped.
+		it("keeps the face turned with the picture when the new look finds none", async () => {
+			findFace.mockResolvedValue(null);
+			const { result } = renderTimeline();
+			await act(async () => {
+				await result.current.setCameraRotation("asset_1", "main", 90);
+			});
+			await waitFor(() => expect(findFace).toHaveBeenCalledTimes(1));
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			// (0.5, 0.3) turned 90 clockwise.
+			const face = doc().assets[0].face;
+			expect(face?.x).toBeCloseTo(0.7, 10);
+			expect(face?.y).toBeCloseTo(0.5, 10);
+			expect(faces).not.toContain(null);
+			expect(faces).not.toContain(undefined);
+		});
+
+		it("is one undo step: the turn and its turned face come back together", async () => {
+			findFace.mockResolvedValue(undefined);
+			const { result } = renderTimeline();
+			await act(async () => {
+				await result.current.setCameraRotation("asset_1", "main", 90);
+			});
+			await waitFor(() => expect(findFace).toHaveBeenCalledTimes(1));
+			expect(doc().assets[0].video?.rotation).toBe(90);
+			act(() => {
+				expect(undo()).toBe(true);
+			});
+			expect(doc().assets[0].video?.rotation).toBeUndefined();
+			expect(doc().assets[0].face).toEqual({ x: 0.5, y: 0.3 });
+			act(() => {
+				expect(undo()).toBe(false);
+			});
+		});
+
+		it("keeps what it had when the look could not be made", async () => {
+			findFace.mockResolvedValue(undefined);
+			const { result } = renderTimeline();
+			await act(async () => {
+				await result.current.setCameraRotation("asset_1", "main", 90);
+			});
+			await waitFor(() => expect(findFace).toHaveBeenCalledTimes(1));
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			// What the turn carried over: (0.5, 0.3) turned 90 clockwise.
+			const face = doc().assets[0].face;
+			expect(face?.x).toBeCloseTo(0.7, 10);
+			expect(face?.y).toBeCloseTo(0.5, 10);
+			expect(faces).not.toContain(undefined);
+		});
 	});
 });
 
@@ -3650,5 +4258,189 @@ describe("useTimeline auto camera zooms and the yapping punch-ins", () => {
 		});
 		expect(doc().zoomRanges).toHaveLength(1);
 		expect(doc().cameraZoomRanges).toHaveLength(0);
+	});
+});
+
+describe("useTimeline.setCameraRotation", () => {
+	const crop = { x: 0.2, y: 0.1, width: 0.6, height: 0.6 };
+	const camera = {
+		sourcePath: "/tmp/screen-cam.mov",
+		startMs: 0,
+		offsetMs: 0,
+		visible: true,
+		width: 1920,
+		height: 1080,
+	};
+	/** A screen take with its camera, framed by hand and followed by a face, with a camera zoom. */
+	const framed = (): AxcutDocument => ({
+		...sampleDoc,
+		assets: [
+			{
+				...sampleDoc.assets[0],
+				cameraTrack: camera,
+				face: { x: 0.4, y: 0.3 },
+				faceTrack: [{ t: 0, x: 0.4, y: 0.3 }],
+			},
+		],
+		timeline: {
+			...sampleDoc.timeline,
+			clips: [
+				{
+					...sampleDoc.timeline.clips[0],
+					look: { webcamCropRegion: crop, webcamCropPan: { x: 0.3, y: 0.9 } },
+				},
+			],
+		},
+		cameraZoomRanges: [
+			{
+				id: "cz_1",
+				startMs: 1000,
+				endMs: 2000,
+				clipId: "clip_a",
+				depth: 3,
+				focus: { cx: 0.9, cy: 0.9 },
+				focusMode: "manual",
+			},
+		],
+	});
+	const current = () => useProjectStore.getState().document as AxcutDocument;
+	const track = () => current().assets[0].cameraTrack;
+
+	beforeEach(() => {
+		useProjectStore.getState().clear();
+		clearHistory();
+		cursorDataMock.mockRejectedValue(new Error("not read"));
+		for (const mock of Object.values(bridgeMocks)) mock.mockReset();
+		bridgeMocks.save.mockImplementation(async (d: typeof sampleDoc) => ({
+			success: true,
+			document: d,
+		}));
+		// The background look for a face finds nothing to write here.
+		Object.defineProperty(window, "electronAPI", {
+			configurable: true,
+			value: { findFaceTrack: vi.fn().mockResolvedValue(undefined), findFace: vi.fn() },
+		});
+		useProjectStore.setState({
+			projectId: "proj_test",
+			document: framed(),
+			revision: 1,
+			status: "ready",
+			error: null,
+		});
+	});
+
+	it("turns the camera, with its size, in one saved document", async () => {
+		const { result } = renderTimeline();
+		let saved = false;
+		await act(async () => {
+			saved = await result.current.setCameraRotation("asset_1", "camera", 90);
+		});
+		expect(saved).toBe(true);
+		expect(track()).toMatchObject({ rotation: 90, width: 1080, height: 1920 });
+		expect(bridgeMocks.save).toHaveBeenCalledTimes(1);
+		const written = bridgeMocks.save.mock.calls[0][0] as AxcutDocument;
+		expect(written.assets[0].cameraTrack).toMatchObject({ rotation: 90, width: 1080 });
+		expect(written.assets[0].faceTrack).toBeUndefined();
+		expect(written.assets[0].face).toEqual({ x: 0.4, y: 0.3 });
+	});
+
+	it("is one undo step: rotation, size, crop, zoom focus and face track come back together", async () => {
+		const before = current();
+		const { result } = renderTimeline();
+		await act(async () => {
+			await result.current.setCameraRotation("asset_1", "camera", 90);
+		});
+		expect(past).toHaveLength(1);
+		const turned = current();
+		expect(turned.timeline.clips[0].look).toBeUndefined();
+		expect(turned.cameraZoomRanges[0]).toMatchObject({ focus: { cx: 0.5, cy: 0.4 } });
+
+		act(() => {
+			expect(undo()).toBe(true);
+		});
+		expect(current()).toEqual(before);
+		expect(track()).toMatchObject({ width: 1920, height: 1080 });
+		expect(track()?.rotation).toBeUndefined();
+		expect(current().timeline.clips[0].look).toMatchObject({ webcamCropRegion: crop });
+		expect(current().cameraZoomRanges[0].focus).toEqual({ cx: 0.9, cy: 0.9 });
+		expect(current().assets[0].faceTrack).toEqual([{ t: 0, x: 0.4, y: 0.3 }]);
+
+		act(() => {
+			expect(redo()).toBe(true);
+		});
+		expect(current()).toEqual(turned);
+		expect(track()).toMatchObject({ rotation: 90, width: 1080, height: 1920 });
+		expect(current().assets[0].faceTrack).toBeUndefined();
+	});
+
+	it("writes nothing, and records no undo step, for the turn it already has", async () => {
+		const { result } = renderTimeline();
+		let saved = true;
+		await act(async () => {
+			saved = await result.current.setCameraRotation("asset_1", "camera", 0);
+		});
+		expect(saved).toBe(false);
+		expect(bridgeMocks.save).not.toHaveBeenCalled();
+		expect(past).toHaveLength(0);
+	});
+});
+
+describe("useTimeline.refreshGraphics with a retired template", () => {
+	// Regression pin, not a RED test: it passes before the change and must keep passing. The four
+	// built-in HyperFrames templates leave the Graphics tab, but a project that has one still
+	// re-renders it by its templateId. The tab's filter is tested in electron/graphics/retired.test.ts.
+	it("still renders an old project's builtin:hook graphic with its template id", async () => {
+		useProjectStore.getState().clear();
+		for (const mock of Object.values(bridgeMocks)) mock.mockReset();
+		bridgeMocks.save.mockImplementation(async (doc: typeof sampleDoc) => ({
+			success: true,
+			document: doc,
+		}));
+		const base = graphicsDocument();
+		const doc = {
+			...base,
+			annotations: [
+				{
+					id: "ann_1",
+					startMs: 0,
+					endMs: 3000,
+					type: "graphic",
+					content: "",
+					position: { x: 0, y: 0 },
+					size: { width: 100, height: 100 },
+					graphicData: {
+						graphicId: "g_1",
+						templateId: "builtin:hook",
+						name: "Hook",
+						fields: [{ id: "text", label: "Text", value: "Hi" }],
+						frames: [{ path: "/old/frame.png", atMs: 0 }],
+						durationMs: 3000,
+						holdMs: 2600,
+					},
+				},
+			],
+		} as unknown as AxcutDocument;
+		useProjectStore.setState({
+			projectId: "proj_1",
+			document: doc,
+			currentTimeSec: 0,
+			revision: 1,
+			status: "ready",
+			error: null,
+		});
+		const render = vi.fn().mockResolvedValue({
+			frames: [{ path: "/old/frame.png", atMs: 0 }],
+			durationMs: 3000,
+			holdMs: 2600,
+		});
+		Object.defineProperty(window, "electronAPI", {
+			configurable: true,
+			value: { graphics: { render } },
+		});
+		const { result } = renderTimeline();
+		await act(async () => {
+			await result.current.refreshGraphics();
+		});
+		expect(render).toHaveBeenCalledWith(expect.objectContaining({ templateId: "builtin:hook" }));
 	});
 });

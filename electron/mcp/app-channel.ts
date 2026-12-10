@@ -36,6 +36,15 @@ import { isMutatingTool } from "../ai-edition/agent-tools";
 import { isProcessAlive } from "../ai-edition/document-service";
 import { renameSyncWithFallback } from "../atomic-rename";
 import {
+	ADD_GRAPHIC_ARGS,
+	ADD_GRAPHIC_TOOL,
+	addGraphicEdit,
+	type GraphicsRenderer,
+	SET_GRAPHIC_FIELDS_ARGS,
+	SET_GRAPHIC_FIELDS_TOOL,
+	setGraphicFieldsEdit,
+} from "./graphic-tools";
+import {
 	FORWARDED_POINTER_TRACK_SCHEMA,
 	POINTER_TRACK_TOOL,
 	pointerTrackEdit,
@@ -66,6 +75,12 @@ interface Discovery {
 	pid: number;
 	endpoint: string;
 	token: string;
+}
+
+/** When an AI app (or the in-app chat) last connected to this app's tools, for "Connect AI". */
+let lastConnectedAt: number | null = null;
+export function appChannelLastConnectedAt(): number | null {
+	return lastConnectedAt;
 }
 
 export function discoveryFilePath(userDataDir: string): string {
@@ -101,6 +116,8 @@ export async function serveAppChannel(options: {
 	userDataDir: string;
 	deps: McpToolDeps;
 	runTool: McpToolRunner;
+	/** The app's graphics renders: a forwarded addGraphic is rendered and placed here. */
+	graphics?: GraphicsRenderer;
 }): Promise<AppChannel> {
 	const token = randomBytes(32).toString("hex");
 	const endpoint = newEndpoint(options.userDataDir);
@@ -129,6 +146,7 @@ export async function serveAppChannel(options: {
 				socket.destroy();
 				return;
 			}
+			lastConnectedAt = Date.now();
 			// What followed the token on the wire is already MCP.
 			const input = new PassThrough();
 			input.write(head.subarray(end + 1));
@@ -147,6 +165,26 @@ export async function serveAppChannel(options: {
 						{ editsAllowed: true, edit: (document) => pointerTrackEdit(document, events, takes) },
 					),
 			);
+			// addGraphic and setGraphicFields from `openscreen mcp`: rendered and placed in this
+			// process, like any edit, so the editor shows them and Cmd+Z takes them back.
+			const graphics = options.graphics;
+			if (graphics) {
+				session.registerTool(ADD_GRAPHIC_TOOL, { inputSchema: ADD_GRAPHIC_ARGS }, (args) =>
+					options.runTool(ADD_GRAPHIC_TOOL, args, {
+						editsAllowed: true,
+						edit: (document) => addGraphicEdit(document, args, graphics),
+					}),
+				);
+				session.registerTool(
+					SET_GRAPHIC_FIELDS_TOOL,
+					{ inputSchema: SET_GRAPHIC_FIELDS_ARGS },
+					(args) =>
+						options.runTool(SET_GRAPHIC_FIELDS_TOOL, args, {
+							editsAllowed: true,
+							edit: (document) => setGraphicFieldsEdit(document, args, graphics),
+						}),
+				);
+			}
 			socket.once("close", () => void session.close());
 			// A JSON-RPC-lines transport over any stream pair, despite its name.
 			session.connect(new StdioServerTransport(input, socket)).catch(() => socket.destroy());

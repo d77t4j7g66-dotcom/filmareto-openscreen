@@ -1,0 +1,76 @@
+[
+	{
+		"space": "frame",
+		"verticalAlign": "bottom",
+		"id": "caption-0",
+		"startMs": 0,
+		"endMs": 1600,
+		"type": "text",
+		"content": "So today we record",
+		"position": {
+			"x": 5,
+			"y": 55.166666666666664
+		},
+		"size": {
+			"width": 90,
+			"height": 20.833333333333336
+		},
+		"style": {
+			"color": "#111111",
+			"backgroundColor": "transparent",
+			"fontSize": 50,
+			"fontFamily": "Geologica",
+			"fontWeight": "bold",
+			"fontStyle": "normal",
+			"textDecoration": "none",
+			"textAlign": "center",
+			"textAnimation": "none"
+		},
+		"zIndex": 100000,
+		"fx": {
+			"linePlate": {
+				"color": "#ffffff",
+				"radiusEm": 0.16,
+				"padXEm": 0.22,
+				"padYEm": 0.06
+			}
+		}
+	},
+	{
+		"space": "frame",
+		"verticalAlign": "bottom",
+		"id": "caption-1",
+		"startMs": 1600,
+		"endMs": 2400,
+		"type": "text",
+		"content": "the screen",
+		"position": {
+			"x": 5,
+			"y": 55.166666666666664
+		},
+		"size": {
+			"width": 90,
+			"height": 20.833333333333336
+		},
+		"style": {
+			"color": "#111111",
+			"backgroundColor": "transparent",
+			"fontSize": 50,
+			"fontFamily": "Geologica",
+			"fontWeight": "bold",
+			"fontStyle": "normal",
+			"textDecoration": "none",
+			"textAlign": "center",
+			"textAnimation": "none"
+		},
+		"zIndex": 100001,
+		"fx": {
+			"linePlate": {
+				"color": "#ffffff",
+				"radiusEm": 0.16,
+				"padXEm": 0.22,
+				"padYEm": 0.06
+			}
+		}
+	}
+]

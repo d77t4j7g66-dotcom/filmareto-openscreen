@@ -2,13 +2,18 @@ import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { useScopedT } from "@/contexts/I18nContext";
+import { lookGraphicsStyle } from "@/lib/ai-edition/looks/graphicsStyle";
+import type { Look } from "@/lib/ai-edition/looks/model";
 import { useProjectStore } from "@/lib/ai-edition/store/projectStore";
 import {
+	ensureKeycapFont,
+	type KeycapFont,
 	type KeycapLabels,
 	type KeycapTheme,
 	keycapTokens,
 	renderKeycapImage,
 } from "@/lib/ai-edition/timeline/keycapImage";
+import { keycapHeightPct } from "@/lib/ai-edition/timeline/keycapPlace";
 import {
 	KEYCAP_HOLD_MS,
 	KEYCAP_STAGGER_MS,
@@ -29,6 +34,10 @@ interface KeycapsDialogProps {
 		plans: KeycapPlan[],
 		options?: { heightPct?: number; y?: number },
 	) => Promise<number>;
+	/** The frame's width over its height. */
+	aspectValue: number;
+	/** The project's look, or null: it decides the legend's font, the theme and the size. */
+	look: Look | null;
 }
 
 /** The modifier words a person types, as the helper names them. */
@@ -84,10 +93,14 @@ export function parseCombination(
 	return key ? { key, modifiers } : null;
 }
 
-function buildParts(tokens: string[], theme: KeycapTheme): KeycapPart[] | undefined {
+function buildParts(
+	tokens: string[],
+	theme: KeycapTheme,
+	font: KeycapFont | undefined,
+): KeycapPart[] | undefined {
 	const parts: KeycapPart[] = [];
 	for (const [index, token] of tokens.entries()) {
-		const image = renderKeycapImage([token], theme);
+		const image = renderKeycapImage([token], theme, font);
 		if (!image) return undefined;
 		parts.push({ token, image, delayMs: index * KEYCAP_STAGGER_MS });
 	}
@@ -105,6 +118,7 @@ function Segmented<T extends string>(props: {
 				<button
 					key={option.value}
 					type="button"
+					aria-pressed={option.value === props.value}
 					onClick={() => props.onChange(option.value)}
 					style={{
 						padding: "7px 12px",
@@ -128,13 +142,34 @@ const fieldLabel = { fontSize: 12, color: "var(--muted)", margin: "10px 0 4px" }
  * Keyboard shortcuts as keycaps: add the keys recorded with the take, in the look chosen here, or
  * one written by hand at the playhead. They become ordinary image annotations on the timeline.
  */
-export function KeycapsDialog({ open, onOpenChange, addKeycaps }: KeycapsDialogProps) {
+export function KeycapsDialog({
+	open,
+	onOpenChange,
+	addKeycaps,
+	aspectValue,
+	look,
+}: KeycapsDialogProps) {
 	const t = useScopedT("timeline");
-	const [theme, setTheme] = useState<KeycapTheme>("dark");
+	// A look decides where the dialog starts: its theme and the size of its frame's shape. The
+	// font is its title font. Without a look: dark, 6.5 % and the system font, as ever.
+	const lookStyle = look ? lookGraphicsStyle(look) : null;
+	const defaultTheme: KeycapTheme = lookStyle?.theme ?? "dark";
+	const defaultHeight = keycapHeightPct({ aspectValue, look });
+	const fontFamily = lookStyle?.font.family;
+	const fontFallback = lookStyle?.font.fallback ?? null;
+	const fontBold = lookStyle?.font.bold ?? false;
+	const font = useMemo<KeycapFont | undefined>(
+		() => (fontFamily ? { family: fontFamily, fallback: fontFallback, bold: fontBold } : undefined),
+		[fontFamily, fontFallback, fontBold],
+	);
+	const [theme, setTheme] = useState<KeycapTheme>(defaultTheme);
 	const [labels, setLabels] = useState<KeycapLabels>("words");
 	const [plainKeys, setPlainKeys] = useState<PlainKeys>("isolated");
 	const [onlyKeys, setOnlyKeys] = useState("");
-	const [heightPct, setHeightPct] = useState(6.5);
+	const [heightPct, setHeightPct] = useState(defaultHeight);
+	// A new look or a new aspect starts the size and the theme over.
+	useEffect(() => setHeightPct(defaultHeight), [defaultHeight]);
+	useEffect(() => setTheme(defaultTheme), [defaultTheme]);
 	const [manual, setManual] = useState("");
 	const [keysByAssetId, setKeysByAssetId] = useState<Map<string, CursorRecordingKey[]>>(new Map());
 	const [busy, setBusy] = useState(false);
@@ -187,7 +222,11 @@ export function KeycapsDialog({ open, onOpenChange, addKeycaps }: KeycapsDialogP
 	const addFromRecording = async () => {
 		setBusy(true);
 		try {
-			const plans = planned.map((plan) => ({ ...plan, parts: buildParts(plan.tokens, theme) }));
+			await ensureKeycapFont(font);
+			const plans = planned.map((plan) => ({
+				...plan,
+				parts: buildParts(plan.tokens, theme, font),
+			}));
 			const added = await addKeycaps(plans, { heightPct });
 			if (added > 0) toast.success(t("keycapsDialog.added", { count: added }));
 			onOpenChange(false);
@@ -209,10 +248,11 @@ export function KeycapsDialog({ open, onOpenChange, addKeycaps }: KeycapsDialogP
 			endMs: nowMs + KEYCAP_HOLD_MS,
 			label: keycapLabel({ ...combination, timeMs: nowMs } as CursorRecordingKey),
 			tokens,
-			parts: buildParts(tokens, theme),
 		};
 		setBusy(true);
 		try {
+			await ensureKeycapFont(font);
+			plan.parts = buildParts(tokens, theme, font);
 			const added = await addKeycaps([plan], { heightPct });
 			if (added > 0) toast.success(t("keycapsDialog.added", { count: added }));
 		} finally {

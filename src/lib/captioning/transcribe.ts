@@ -6,6 +6,11 @@ export interface CaptionSegment {
 	startSec: number;
 	endSec: number;
 	text: string;
+	/**
+	 * How sure the engine was of the word, when it said (0..1). Only a segment that is one word
+	 * carries it: a phrase has no single confidence to hand to its words.
+	 */
+	confidence?: number;
 }
 
 /**

@@ -148,6 +148,22 @@ pub struct Decoder {
     peek_frame: *mut crate::ffi::AVFrame,
     /// `true` si `peek_frame` porte une frame décodée en attente de `commit_peek`.
     has_peek: bool,
+    /// Clockwise quarter turn the container's display matrix asks for, read once at open (a
+    /// phone clip). 0 for a file without one.
+    container_turns: u16,
+    /// The user's extra turn on top of it (`SceneClip::screen_rotation` / `webcam_rotation`).
+    user_turns: u16,
+    /// Turns every frame leaving the decoder upright when the total turn is not 0. `None` for an
+    /// upright stream, which then pays nothing (`frame_rotation`).
+    rotator: Option<crate::frame_rotation::FrameRotator>,
+    /// The current frame is decoded but not turned yet. Frames a seek or a walk decodes on the
+    /// way to its target are never handed out, so they are never turned: only the one a public
+    /// call returns is (`finish_turn`). Never left `true` past a public call.
+    turn_pending: bool,
+    /// The file, for the error an export gives when a frame cannot be turned.
+    path: String,
+    /// Preview or export: an export fails on a frame it cannot turn, the preview shows it as is.
+    intent: DecodeIntent,
 }
 
 impl Decoder {
@@ -345,6 +361,11 @@ impl Decoder {
                 "avcodec_open2",
             )?;
 
+            // A phone clip says in its container how to turn its coded frame (portrait phones
+            // store landscape frames). Read once here; the frames leave the decoder upright.
+            let container_turns = container_turns_of(codecpar);
+            let rotator = rotator_for(container_turns, path, intent)?;
+
             Ok(Decoder {
                 fmt,
                 dctx,
@@ -357,6 +378,12 @@ impl Decoder {
                 cpu,
                 peek_frame: crate::ffi::av_frame_alloc(),
                 has_peek: false,
+                container_turns,
+                user_turns: 0,
+                rotator,
+                turn_pending: false,
+                path: path.to_string(),
+                intent,
             })
         }
     }
@@ -436,14 +463,13 @@ impl Decoder {
         // L'état vient d'être jeté : plus aucune frame courante exploitable.
         self.cur_pts = None;
         self.sent_eof = false;
-        let first = self.next()?;
-        if first.is_null() {
+        if self.next_presented()?.is_null() {
             return Ok(ptr::null_mut());
         }
         if tb_sec <= 0.0 {
-            return Ok(first);
+            return self.finish_turn();
         }
-        self.settle_at(seconds, tb_sec, first)
+        self.settle_at(seconds, tb_sec)
     }
 
     /// From `current`, the frame just decoded, moves on to the frame on screen at `seconds`: the
@@ -451,23 +477,29 @@ impl Decoder {
     /// later. Then `current` stays, and the later frame waits as the peek for its turn. A frame
     /// without a usable pts is taken as it comes, and the end of the stream before the target is
     /// `null`, both as before (`seek_to_or_last` places the last frame).
-    unsafe fn settle_at(
-        &mut self,
-        seconds: f64,
-        tb_sec: f64,
-        mut current: *mut crate::ffi::AVFrame,
-    ) -> Result<*mut crate::ffi::AVFrame> {
+    ///
+    /// The frames passed on the way are not turned; only the one it stops on is (`finish_turn`).
+    unsafe fn settle_at(&mut self, seconds: f64, tb_sec: f64) -> Result<*mut crate::ffi::AVFrame> {
         loop {
             let Some(pts) = self.cur_pts else {
-                return Ok(current);
+                return self.finish_turn();
             };
             if (pts as f64) * tb_sec >= seconds - tb_sec * 0.5 {
-                return Ok(current);
+                return self.finish_turn();
             }
             match self.peek_next_time_sec()? {
-                NextFrameTime::At(next) if next > seconds + STILL_GAP_SEC => return Ok(current),
-                NextFrameTime::At(_) | NextFrameTime::Unknown => current = self.commit_peek()?,
-                NextFrameTime::Eof => return Ok(ptr::null_mut()),
+                NextFrameTime::At(next) if next > seconds + STILL_GAP_SEC => return self.finish_turn(),
+                NextFrameTime::At(_) | NextFrameTime::Unknown => {
+                    if self.commit_peek_presented()?.is_null() {
+                        self.finish_turn()?;
+                        return Ok(ptr::null_mut());
+                    }
+                }
+                NextFrameTime::Eof => {
+                    // Nothing is handed out, but the held frame stays `cur_frame`: keep it turned.
+                    self.finish_turn()?;
+                    return Ok(ptr::null_mut());
+                }
             }
         }
     }
@@ -496,8 +528,7 @@ impl Decoder {
     unsafe fn decode_forward_to(&mut self, seconds: f64, tb_sec: f64) -> Result<*mut crate::ffi::AVFrame> {
         // From the frame held now, which is before the target (the caller checked): the same
         // rule as the keyframe seek, so both paths land on the same frame.
-        let current = self.cur_frame();
-        self.settle_at(seconds, tb_sec, current)
+        self.settle_at(seconds, tb_sec)
     }
 
     /// Rend la prochaine frame (valide jusqu'au prochain appel), ou null à EOF.
@@ -506,22 +537,32 @@ impl Decoder {
     /// Windows, juste sans le dispatch D3D11VA (le GPU hand-off est déjà fait par
     /// `av_hwdevice_ctx_create`).
     pub unsafe fn next(&mut self) -> Result<*mut crate::ffi::AVFrame> {
+        if self.next_presented()?.is_null() {
+            return Ok(ptr::null_mut());
+        }
+        self.finish_turn()
+    }
+
+    /// `next`, without the turn: the frame as the backend presents it, its turn left pending.
+    unsafe fn next_presented(&mut self) -> Result<*mut crate::ffi::AVFrame> {
         // Un peek déjà décodé en attente : l'appelant n'est pas passé par `commit_peek`
         // (chemins qui ne raisonnent pas en hold, ex. `seek_to`/`decode_forward_to` après
         // qu'aucun peek n'ait été posé) — le promouvoir reste correct dans tous les cas :
         // c'est bien la prochaine frame du flux.
         if self.has_peek {
-            return self.commit_peek();
+            return self.commit_peek_presented();
         }
         if !self.receive_into(self.frame)? {
             return Ok(ptr::null_mut());
         }
         let pts = (*self.frame).best_effort_timestamp;
         self.cur_pts = if pts == i64::MIN { None } else { Some(pts) };
-        match &mut self.cpu {
-            Some(cpu) => cpu.present(self.frame),
-            None => Ok(self.frame),
-        }
+        let presented = match &mut self.cpu {
+            Some(cpu) => cpu.present(self.frame)?,
+            None => self.frame,
+        };
+        self.turn_pending = self.rotator.is_some();
+        Ok(presented)
     }
 
     /// Décode dans `into` (buffer courant ou de lookahead) jusqu'à obtenir une frame ou
@@ -587,6 +628,21 @@ impl Decoder {
     /// rang de frame courante — échange de pointeurs, aucune E/S. Ne doit être appelé
     /// qu'après un `peek_next_time_sec` ayant renvoyé une frame.
     pub(crate) unsafe fn commit_peek(&mut self) -> Result<*mut crate::ffi::AVFrame> {
+        if self.commit_peek_presented()?.is_null() {
+            return Ok(ptr::null_mut());
+        }
+        self.finish_turn()
+    }
+
+    /// `commit_peek` for a walk that adopts several frames and hands out only the last
+    /// (`timeline_walk::advance_decoder_to`): no turn, `false` when there was no frame to adopt.
+    /// The caller ends with `finish_turn`.
+    pub(crate) unsafe fn commit_peek_deferred(&mut self) -> Result<bool> {
+        Ok(!self.commit_peek_presented()?.is_null())
+    }
+
+    /// `commit_peek`, without the turn: its turn left pending.
+    unsafe fn commit_peek_presented(&mut self) -> Result<*mut crate::ffi::AVFrame> {
         // `bail!` et non `debug_assert!` : compilée en release, l'assertion disparaissait
         // et l'échange promouvait un `AVFrame` jamais rempli, avec un
         // `best_effort_timestamp` indéterminé, jusque dans le chemin de présentation.
@@ -597,17 +653,93 @@ impl Decoder {
         self.has_peek = false;
         let pts = (*self.frame).best_effort_timestamp;
         self.cur_pts = if pts == i64::MIN { None } else { Some(pts) };
-        match &mut self.cpu {
-            Some(cpu) => cpu.present(self.frame),
-            None => Ok(self.frame),
-        }
+        let presented = match &mut self.cpu {
+            Some(cpu) => cpu.present(self.frame)?,
+            None => self.frame,
+        };
+        self.turn_pending = self.rotator.is_some();
+        Ok(presented)
     }
 
     pub unsafe fn cur_frame(&self) -> *mut crate::ffi::AVFrame {
+        debug_assert!(!self.turn_pending, "a turn left pending past a public call");
+        let presented = self.presented_frame();
+        // The turned frame stands for the presented one while that one has a picture: every
+        // frame `next`/`commit_peek` hand out was turned on the way, and `set_user_rotation`
+        // turns the held one again. Without a picture (end of stream) it is the frame as it is.
+        match &self.rotator {
+            Some(rotator) if crate::frame_rotation::pixel_buffer_of(presented).is_some() => {
+                rotator.current().unwrap_or(presented)
+            }
+            _ => presented,
+        }
+    }
+
+    /// The current frame as the backend presents it, before any turn.
+    unsafe fn presented_frame(&self) -> *mut crate::ffi::AVFrame {
         match &self.cpu {
             Some(cpu) => cpu.current(),
             None => self.frame,
         }
+    }
+
+    /// Turns the current frame if its turn is pending, and returns it as `cur_frame` gives it.
+    /// Every public call that hands a frame out ends here, so exactly the frames handed out are
+    /// turned, each once.
+    pub(crate) unsafe fn finish_turn(&mut self) -> Result<*mut crate::ffi::AVFrame> {
+        if self.turn_pending {
+            self.turn_pending = false;
+            let presented = self.presented_frame();
+            if crate::frame_rotation::pixel_buffer_of(presented).is_some() {
+                self.turn_upright(presented)?;
+            }
+        }
+        Ok(self.cur_frame())
+    }
+
+    /// The single step every frame leaving the decoder goes through: turned upright when the
+    /// stream has a rotation, untouched (and free) when it has none.
+    unsafe fn turn_upright(&mut self, presented: *mut crate::ffi::AVFrame) -> Result<*mut crate::ffi::AVFrame> {
+        match &mut self.rotator {
+            Some(rotator) => rotator.rotate(presented),
+            None => Ok(presented),
+        }
+    }
+
+    /// The user's clockwise turn for this file (0, 90, 180, 270; anything else is 0), on top of
+    /// the container's. The frame already held is turned again at once, so a paused preview shows
+    /// the change without decoding anything.
+    pub fn set_user_rotation(&mut self, user_turns: u16) -> Result<()> {
+        self.user_turns = crate::frame_rotation::normalize_turns(user_turns);
+        let total = crate::frame_rotation::effective_quarter_turns(self.container_turns, self.user_turns);
+        if total == self.rotation_turns() {
+            return Ok(());
+        }
+        self.rotator = rotator_for(total, &self.path, self.intent)?;
+        self.turn_pending = false;
+        unsafe {
+            let presented = self.presented_frame();
+            if crate::frame_rotation::pixel_buffer_of(presented).is_some() {
+                self.turn_upright(presented)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The total clockwise turn applied to the frames leaving this decoder.
+    pub fn rotation_turns(&self) -> u16 {
+        self.rotator.as_ref().map_or(0, |rotator| rotator.turns())
+    }
+
+    /// How many frames this decoder has turned (tests: one turn per frame handed out).
+    #[cfg(test)]
+    pub(crate) fn turned_count(&self) -> u64 {
+        self.rotator.as_ref().map_or(0, |r| r.turned_count())
+    }
+
+    /// The clockwise turn the container's display matrix asks for.
+    pub fn container_rotation_turns(&self) -> u16 {
+        self.container_turns
     }
 
     /// Le décodeur rend-il ses frames par VideoToolbox (`false` = chemin logiciel
@@ -682,6 +814,48 @@ impl Drop for Decoder {
             crate::ffi::avformat_close_input(&mut self.fmt);
         }
     }
+}
+
+/// The rotator for a total turn of `path`. An export fails loudly: a rotator that cannot be made
+/// is an error naming the file, and so is any frame it cannot turn. The preview never fails to
+/// open over it: without a rotator the frames show as they are, with one line in the log.
+fn rotator_for(
+    total: u16,
+    path: &str,
+    intent: DecodeIntent,
+) -> Result<Option<crate::frame_rotation::FrameRotator>> {
+    match crate::frame_rotation::FrameRotator::new(total) {
+        Ok(Some(mut rotator)) => {
+            if intent == DecodeIntent::Export {
+                rotator.fail_loudly(path);
+            }
+            Ok(Some(rotator))
+        }
+        Ok(None) => Ok(None),
+        Err(e) if intent == DecodeIntent::Export => Err(e.context(format!("rotation {total}° de {path}"))),
+        Err(e) => {
+            eprintln!("[pipeline] rotation {total}° de {path} indisponible, image telle quelle : {e:#}");
+            Ok(None)
+        }
+    }
+}
+
+/// The clockwise quarter turn a stream's display matrix asks for (`frame_rotation` has the sign
+/// convention), 0 without one. ffmpeg keeps the container's matrix in the stream parameters'
+/// coded side data; libavcodec never applies it to the frames.
+unsafe fn container_turns_of(codecpar: *const crate::ffi::AVCodecParameters) -> u16 {
+    let sd = crate::ffi::av_packet_side_data_get(
+        (*codecpar).coded_side_data,
+        (*codecpar).nb_coded_side_data,
+        crate::ffi::AVPacketSideDataType::AV_PKT_DATA_DISPLAYMATRIX,
+    );
+    // Nine int32 values, 16.16 and 2.30 fixed point.
+    if sd.is_null() || (*sd).data.is_null() || (*sd).size < 9 * std::mem::size_of::<i32>() {
+        return 0;
+    }
+    crate::frame_rotation::container_turns_from_display_rotation(crate::ffi::av_display_rotation_get(
+        (*sd).data as *const i32,
+    ))
 }
 
 /// Callback `get_format` pour VideoToolbox — quand libavcodec offre une liste de pix_fmts

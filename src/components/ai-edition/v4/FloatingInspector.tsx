@@ -65,10 +65,12 @@ import {
 	TEXT_ANIMATION_VALUES,
 } from "@/lib/ai-edition/annotations/textAnimation";
 import { TITLE_STYLE_IDS, titleStylePatch } from "@/lib/ai-edition/captions";
+import { rotationOfPicture } from "@/lib/ai-edition/document/cameraRotation";
 import { regionOnTalkingHead } from "@/lib/ai-edition/document/cameraTake";
 import { hasTakeFramePosition } from "@/lib/ai-edition/document/framePosition";
 import { referenceClipDims, resolveAspectRatioValue } from "@/lib/ai-edition/document/outputFormat";
 import { clipLabel } from "@/lib/ai-edition/document/script";
+import { readProjectLook } from "@/lib/ai-edition/looks/read";
 import type {
 	AxcutAnnotationRegion,
 	AxcutClip,
@@ -92,6 +94,7 @@ import { getAssetPath } from "@/lib/assetPath";
 import { clampToBound } from "@/lib/projectDefaults";
 import { checkShaderEffectCode } from "@/native/compositorViewClient";
 import { annotationFootageRect, zoomScaleLimit } from "@/native/sceneDescription";
+import { canRotateCamera } from "@/utils/platformUtils";
 import { ColorField } from "../ColorField";
 import shell from "../NewEditorShell.module.css";
 import {
@@ -107,6 +110,7 @@ import {
 } from "../RightPanes";
 import { useHasRecordedCursor } from "../recordedCursorTypes";
 import { TextColorField } from "../TextColorField";
+import { CameraRotateControl } from "./CameraRotateControl";
 import styles from "./EditorShellV4.module.css";
 import { PipCropDialog } from "./PipCropDialog";
 
@@ -147,6 +151,9 @@ interface FloatingInspectorProps {
 	clips: AxcutClip[];
 	onEditClip: (clip: AxcutClip) => void;
 	transcriptProps: TranscriptProps;
+	/** The editor's timeline write queue, which "Rotate camera" goes through so two quick turns
+	 * cannot start from the same document (`useSequentialTimelineOps`). */
+	enqueueTimelineWrite?: <T>(task: () => Promise<T> | T) => Promise<T>;
 	/** Drives the selected-element settings pane (zoom/speed/annotation/trim) —
 	 * takes over the inspector, forcing it open, whenever a timeline region is
 	 * selected. Clicking elsewhere on the timeline clears the selection
@@ -162,6 +169,7 @@ export function FloatingInspector({
 	clips,
 	onEditClip,
 	transcriptProps,
+	enqueueTimelineWrite,
 	tl,
 }: FloatingInspectorProps) {
 	const ts = useScopedT("settings");
@@ -171,12 +179,16 @@ export function FloatingInspector({
 	// unknown, and a choice of it that lost its footing falls back to the first facet.
 	const hasCursor = useHasRecordedCursor() === true;
 	// The same for the camera pane: it arranges a camera beside the screen, and a take of the camera
-	// alone has none to arrange. It is offered for one all the same when a vertical format cuts
-	// it, since where that cut sits ("Frame position") is placed there, with the camera.
+	// alone has none to arrange. It is offered for one all the same: where its cut sits ("Frame
+	// position") is placed there, with the camera, and so is "Rotate camera", which a camera filmed
+	// on its side needs whatever the format.
+	// Offered for a camera only where it can be turned (`canRotateCamera`): elsewhere the pane would
+	// hold nothing but a notice, so a take shown whole has no pane there.
 	const hasCamera = useProjectStore((s) =>
 		s.document
 			? hasAnyClipWithCamera(s.document.assets, s.document.timeline.clips) ||
-				hasTakeFramePosition(s.document)
+				hasTakeFramePosition(s.document) ||
+				(canRotateCamera() && hasAnyCameraPicture(s.document.assets, s.document.timeline.clips))
 			: true,
 	);
 	const facets = FACETS.filter(
@@ -207,7 +219,13 @@ export function FloatingInspector({
 					) : audioTrackSelected ? (
 						<AudioTrackPane tl={tl} onClose={() => tl.clearSelection()} />
 					) : (
-						<FacetBody facet={facet} onCollapse={onToggleOpen} transcriptProps={transcriptProps} />
+						<FacetBody
+							facet={facet}
+							onCollapse={onToggleOpen}
+							transcriptProps={transcriptProps}
+							setCameraRotation={tl.setCameraRotation}
+							enqueueWrite={enqueueTimelineWrite}
+						/>
 					)}
 				</div>
 			) : null}
@@ -872,6 +890,8 @@ function SelectionPane({ tl, onClose }: { tl: TimelineApi; onClose: () => void }
 		return {
 			src: toFileUrl(asset.originalPath),
 			seekSec: clip.sourceStartSec + Math.max(0, t - clip.timelineStartSec),
+			// A take that is its own camera may be turned: the area is picked on the turned picture.
+			rotation: rotationOfPicture(asset, "main"),
 		};
 	};
 	// What a PiP's source rect is once locked to its box: the same call the scene makes.
@@ -1118,6 +1138,19 @@ function SelectionPane({ tl, onClose }: { tl: TimelineApi; onClose: () => void }
 					)}
 					<div style={bodyStyle}>
 						<GraphicFields graphic={region.graphicData} tl={tl} />
+						{paneRow(
+							te("inspector.graphicBehind"),
+							<Toggle
+								checked={region.behind === true}
+								ariaLabel={te("inspector.graphicBehind")}
+								onChange={(next) =>
+									void tl.setGraphicBehind(region.graphicData?.graphicId ?? "", next)
+								}
+							/>,
+						)}
+						<span style={{ fontSize: 12, color: "var(--fg-2)" }}>
+							{te("inspector.graphicBehindHint")}
+						</span>
 					</div>
 				</div>
 			);
@@ -1169,6 +1202,7 @@ function SelectionPane({ tl, onClose }: { tl: TimelineApi; onClose: () => void }
 									convertAnnotationKind(region, kind, {
 										footage: footageOf(region.id),
 										frameAspect,
+										look: readProjectLook(doc),
 									}),
 								);
 								void tl.commitAnnotationChange();
@@ -1519,6 +1553,7 @@ function SelectionPane({ tl, onClose }: { tl: TimelineApi; onClose: () => void }
 								onOpenChange={(open) => setPipCropFor(open ? region.id : null)}
 								videoSrc={pipCropStill()?.src ?? null}
 								seekSec={pipCropStill()?.seekSec ?? 0}
+								rotation={pipCropStill()?.rotation ?? 0}
 								value={(region.pipData ?? DEFAULT_PIP_DATA).source}
 								onApply={(rect, sourceAspect) => {
 									const pip = region.pipData ?? DEFAULT_PIP_DATA;
@@ -1538,7 +1573,14 @@ function SelectionPane({ tl, onClose }: { tl: TimelineApi; onClose: () => void }
 							/>
 						</>
 					) : null}
-					{region.type === "text"
+					{region.type === "text" && readProjectLook(doc) ? (
+						// A looked project's titles take their style from the look (Apply look to graphics),
+						// so the 25 old styles are not offered; a title that carries one keeps drawing it.
+						<span style={{ fontSize: 12, color: "var(--fg-2)" }}>
+							{ts("captions.titleFromLook")}
+						</span>
+					) : null}
+					{region.type === "text" && !readProjectLook(doc)
 						? paneStack(
 								ts("captions.style"),
 								<div
@@ -2075,10 +2117,14 @@ function FacetBody({
 	facet,
 	onCollapse,
 	transcriptProps,
+	setCameraRotation,
+	enqueueWrite,
 }: {
 	facet: Facet;
 	onCollapse: () => void;
 	transcriptProps: TranscriptProps;
+	setCameraRotation: TimelineApi["setCameraRotation"];
+	enqueueWrite?: <T>(task: () => Promise<T> | T) => Promise<T>;
 }) {
 	const te = useScopedT("editor");
 	// A small collapse affordance floated over the reused pane header.
@@ -2109,7 +2155,23 @@ function FacetBody({
 		</Tooltip>
 	);
 
-	if (facet === "layout") return wrap(collapse, <SegmentScoped body={<LayoutPane />} />);
+	if (facet === "layout") {
+		return wrap(
+			collapse,
+			<SegmentScoped
+				body={
+					<LayoutPane
+						cameraTurn={
+							<CameraRotateControl
+								setCameraRotation={setCameraRotation}
+								enqueueWrite={enqueueWrite}
+							/>
+						}
+					/>
+				}
+			/>,
+		);
+	}
 	if (facet === "audio") return wrap(collapse, <AudioPane />);
 	if (facet === "cursor") return wrap(collapse, <CursorPane />);
 	if (facet === "transcript") return wrap(collapse, <TranscriptPane {...transcriptProps} />);

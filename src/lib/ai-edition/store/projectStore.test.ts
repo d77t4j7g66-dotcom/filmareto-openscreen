@@ -20,11 +20,15 @@ const toastMocks = vi.hoisted(() => ({
 // jsdom never fires loadedmetadata, so an unmocked probe would block on its
 // timeout. Everything else in the module (probeVideoDimensions) stays real so
 // the video-import tests above are untouched.
-const durationMocks = vi.hoisted(() => ({ probeAudioDuration: vi.fn() }));
+const durationMocks = vi.hoisted(() => ({
+	probeAudioDuration: vi.fn(),
+	probeVideoDimensions: vi.fn(),
+}));
 
 vi.mock("../timeline/duration", async (importOriginal) => ({
 	...(await importOriginal<typeof import("../timeline/duration")>()),
 	probeAudioDuration: durationMocks.probeAudioDuration,
+	probeVideoDimensions: durationMocks.probeVideoDimensions,
 }));
 
 vi.mock("@/native/client", () => ({
@@ -85,6 +89,9 @@ describe("useProjectStore", () => {
 		}
 		toastMocks.error.mockReset();
 		durationMocks.probeAudioDuration.mockReset();
+		// A <video> in jsdom never loads metadata, so the real probe only ever answered null.
+		durationMocks.probeVideoDimensions.mockReset();
+		durationMocks.probeVideoDimensions.mockResolvedValue(null);
 		// biome-ignore lint/suspicious/noExplicitAny: test-only stub of the legacy contextBridge surface
 		(window as any).electronAPI = { findRecordingCamera: vi.fn() };
 	});
@@ -249,6 +256,158 @@ describe("useProjectStore", () => {
 		const camera = useProjectStore.getState().document?.assets[0]?.cameraTrack;
 		expect(camera?.sourcePath).toBe("/tmp/screen-webcam.webm");
 		expect(camera?.offsetMs).toBe(-193);
+	});
+
+	describe("addAsset stamps the turn the recorder gave the camera", () => {
+		const videoAsset = {
+			id: "asset_1",
+			kind: "video",
+			label: "take.mov",
+			originalPath: "/tmp/take.mov",
+		};
+
+		// What the native helper names a take that is only the camera (`mainTakeIsCamera`).
+		const cameraTake = {
+			id: "asset_1",
+			kind: "video",
+			label: "recording-7.mov",
+			originalPath: "/tmp/recording-7.mov",
+		};
+
+		function adopt(asset: Record<string, unknown> = videoAsset) {
+			useProjectStore.setState({
+				projectId: "proj_test",
+				document: sampleDoc,
+				revision: 1,
+				status: "ready",
+				error: null,
+			});
+			bridgeMocks.save.mockImplementation(async (document) => ({ success: true, document }));
+			bridgeMocks.addAsset.mockResolvedValue({
+				assetId: "asset_1",
+				document: {
+					...sampleDoc,
+					assets: [asset],
+					project: { ...sampleDoc.project, primaryAssetId: "asset_1" },
+				},
+			});
+		}
+		const lookup = (answer: unknown) =>
+			// biome-ignore lint/suspicious/noExplicitAny: test-only stub of the legacy contextBridge surface
+			(window as any).electronAPI.findRecordingCamera.mockResolvedValue(answer);
+
+		it("turns a screen take's camera file: the turn and the swapped size, in one write", async () => {
+			adopt();
+			durationMocks.probeVideoDimensions.mockResolvedValue({ width: 1920, height: 1080 });
+			lookup({
+				success: true,
+				webcamVideoPath: "/tmp/take-webcam.mov",
+				offsetMs: 0,
+				webcamRotation: 90,
+			});
+
+			await useProjectStore.getState().addAsset("/tmp/take.mov");
+
+			const camera = useProjectStore.getState().document?.assets[0]?.cameraTrack;
+			expect(camera).toMatchObject({
+				sourcePath: "/tmp/take-webcam.mov",
+				rotation: 90,
+				// The stored size is the picture as shown: the file's, turned.
+				width: 1080,
+				height: 1920,
+			});
+			expect(bridgeMocks.save).toHaveBeenCalledTimes(1);
+		});
+
+		it("stamps the turn on a camera whose size could not be probed yet, and leaves the size unknown", async () => {
+			adopt();
+			lookup({
+				success: true,
+				webcamVideoPath: "/tmp/take-webcam.mov",
+				offsetMs: 0,
+				webcamRotation: 270,
+			});
+
+			await useProjectStore.getState().addAsset("/tmp/take.mov");
+
+			const camera = useProjectStore.getState().document?.assets[0]?.cameraTrack;
+			expect(camera?.rotation).toBe(270);
+			expect(camera?.width).toBeUndefined();
+			expect(camera?.height).toBeUndefined();
+		});
+
+		it("turns a camera-only take's own picture: video.rotation and the swapped size", async () => {
+			adopt({
+				...cameraTake,
+				video: { codec: "hevc", width: 1920, height: 1080, fps: 30 },
+			});
+			lookup({ success: true, screenRotation: 90 });
+
+			await useProjectStore.getState().addAsset(cameraTake.originalPath);
+
+			const asset = useProjectStore.getState().document?.assets[0];
+			expect(asset?.video).toMatchObject({ rotation: 90, width: 1080, height: 1920 });
+			// A camera-only take has no camera file beside it to link.
+			expect(asset?.cameraTrack).toBeNull();
+			expect(bridgeMocks.save).toHaveBeenCalledTimes(1);
+			// Not an edit of the user's: Ctrl+Z must not take the turn off the import.
+			expect(past).toHaveLength(0);
+		});
+
+		it("turns a camera-only take whose size is not known yet, for the backfill to stamp turned", async () => {
+			adopt(cameraTake);
+			lookup({ success: true, screenRotation: 180 });
+
+			await useProjectStore.getState().addAsset(cameraTake.originalPath);
+
+			const video = useProjectStore.getState().document?.assets[0]?.video;
+			expect(video?.rotation).toBe(180);
+			expect(video?.width ?? 0).toBe(0);
+		});
+
+		it("stamps the turn on a camera-only take the browser recorded: not yet known to be a camera by its name or its face", async () => {
+			// The helper could not record and the browser did (`recording-<id>.webm`): the take is
+			// still the camera, and the recorder says so; it must not link sideways.
+			adopt({
+				...cameraTake,
+				label: "recording-7.webm",
+				originalPath: "/tmp/recording-7.webm",
+				video: { codec: "vp9", width: 1280, height: 720, fps: 30 },
+			});
+			lookup({ success: true, screenRotation: 90 });
+
+			await useProjectStore.getState().addAsset("/tmp/recording-7.webm");
+
+			expect(useProjectStore.getState().document?.assets[0]?.video).toMatchObject({
+				rotation: 90,
+				width: 720,
+				height: 1280,
+			});
+		});
+
+		it("stamps nothing, and writes nothing, for a take that was not turned", async () => {
+			adopt();
+			lookup({ success: false, error: "No camera attached to this recording" });
+
+			await useProjectStore.getState().addAsset("/tmp/take.mov");
+
+			expect(bridgeMocks.save).not.toHaveBeenCalled();
+			const asset = useProjectStore.getState().document?.assets[0];
+			expect(asset?.video?.rotation).toBeUndefined();
+			expect(asset?.cameraTrack).toBeNull();
+		});
+
+		it("links an unturned camera with no rotation key", async () => {
+			adopt();
+			durationMocks.probeVideoDimensions.mockResolvedValue({ width: 1920, height: 1080 });
+			lookup({ success: true, webcamVideoPath: "/tmp/take-webcam.mov", offsetMs: 0 });
+
+			await useProjectStore.getState().addAsset("/tmp/take.mov");
+
+			const camera = useProjectStore.getState().document?.assets[0]?.cameraTrack;
+			expect(camera).toMatchObject({ width: 1920, height: 1080 });
+			expect(camera).not.toHaveProperty("rotation");
+		});
 	});
 
 	it("addAsset stays silent (no toast) when a plain imported video has no camera", async () => {

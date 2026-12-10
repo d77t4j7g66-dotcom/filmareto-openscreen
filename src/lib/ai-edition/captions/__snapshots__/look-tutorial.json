@@ -1,0 +1,344 @@
+[
+	{
+		"space": "frame",
+		"verticalAlign": "bottom",
+		"id": "caption-words",
+		"startMs": 0,
+		"endMs": 400,
+		"type": "text",
+		"content": "So today we",
+		"position": {
+			"x": 16.665,
+			"y": 47.5
+		},
+		"size": {
+			"width": 66.67,
+			"height": 15
+		},
+		"style": {
+			"color": "#FFFFFF",
+			"backgroundColor": "transparent",
+			"fontSize": 36,
+			"fontFamily": "Inter",
+			"fontWeight": "bold",
+			"fontStyle": "normal",
+			"textDecoration": "none",
+			"textAlign": "center",
+			"textAnimation": "none"
+		},
+		"zIndex": 100000,
+		"runs": [
+			{
+				"start": 0,
+				"len": 2,
+				"color": "#FFFFFF"
+			},
+			{
+				"start": 3,
+				"len": 5,
+				"color": "rgba(255, 255, 255, 0.4)"
+			},
+			{
+				"start": 9,
+				"len": 2,
+				"color": "rgba(255, 255, 255, 0.4)"
+			}
+		],
+		"stroke": {
+			"color": "#000000",
+			"em": 0.04
+		},
+		"shadow": {
+			"color": "rgba(0, 0, 0, 0.85)",
+			"blurEm": 0.2,
+			"yEm": 0.05
+		},
+		"fx": {},
+		"fontFallback": "Geologica Black"
+	},
+	{
+		"space": "frame",
+		"verticalAlign": "bottom",
+		"id": "caption-words",
+		"startMs": 400,
+		"endMs": 800,
+		"type": "text",
+		"content": "So today we",
+		"position": {
+			"x": 16.665,
+			"y": 47.5
+		},
+		"size": {
+			"width": 66.67,
+			"height": 15
+		},
+		"style": {
+			"color": "#FFFFFF",
+			"backgroundColor": "transparent",
+			"fontSize": 36,
+			"fontFamily": "Inter",
+			"fontWeight": "bold",
+			"fontStyle": "normal",
+			"textDecoration": "none",
+			"textAlign": "center",
+			"textAnimation": "none"
+		},
+		"zIndex": 100000,
+		"runs": [
+			{
+				"start": 0,
+				"len": 2,
+				"color": "rgba(255, 255, 255, 0.75)"
+			},
+			{
+				"start": 3,
+				"len": 5,
+				"color": "#FFFFFF"
+			},
+			{
+				"start": 9,
+				"len": 2,
+				"color": "rgba(255, 255, 255, 0.4)"
+			}
+		],
+		"stroke": {
+			"color": "#000000",
+			"em": 0.04
+		},
+		"shadow": {
+			"color": "rgba(0, 0, 0, 0.85)",
+			"blurEm": 0.2,
+			"yEm": 0.05
+		},
+		"fx": {},
+		"fontFallback": "Geologica Black"
+	},
+	{
+		"space": "frame",
+		"verticalAlign": "bottom",
+		"id": "caption-words",
+		"startMs": 800,
+		"endMs": 1200,
+		"type": "text",
+		"content": "So today we",
+		"position": {
+			"x": 16.665,
+			"y": 47.5
+		},
+		"size": {
+			"width": 66.67,
+			"height": 15
+		},
+		"style": {
+			"color": "#FFFFFF",
+			"backgroundColor": "transparent",
+			"fontSize": 36,
+			"fontFamily": "Inter",
+			"fontWeight": "bold",
+			"fontStyle": "normal",
+			"textDecoration": "none",
+			"textAlign": "center",
+			"textAnimation": "none"
+		},
+		"zIndex": 100000,
+		"runs": [
+			{
+				"start": 0,
+				"len": 2,
+				"color": "rgba(255, 255, 255, 0.75)"
+			},
+			{
+				"start": 3,
+				"len": 5,
+				"color": "rgba(255, 255, 255, 0.75)"
+			},
+			{
+				"start": 9,
+				"len": 2,
+				"color": "#FFFFFF"
+			}
+		],
+		"stroke": {
+			"color": "#000000",
+			"em": 0.04
+		},
+		"shadow": {
+			"color": "rgba(0, 0, 0, 0.85)",
+			"blurEm": 0.2,
+			"yEm": 0.05
+		},
+		"fx": {},
+		"fontFallback": "Geologica Black"
+	},
+	{
+		"space": "frame",
+		"verticalAlign": "bottom",
+		"id": "caption-words",
+		"startMs": 1200,
+		"endMs": 1600,
+		"type": "text",
+		"content": "record the screen",
+		"position": {
+			"x": 16.665,
+			"y": 47.5
+		},
+		"size": {
+			"width": 66.67,
+			"height": 15
+		},
+		"style": {
+			"color": "#FFFFFF",
+			"backgroundColor": "transparent",
+			"fontSize": 36,
+			"fontFamily": "Inter",
+			"fontWeight": "bold",
+			"fontStyle": "normal",
+			"textDecoration": "none",
+			"textAlign": "center",
+			"textAnimation": "none"
+		},
+		"zIndex": 100001,
+		"runs": [
+			{
+				"start": 0,
+				"len": 6,
+				"color": "#FFFFFF"
+			},
+			{
+				"start": 7,
+				"len": 3,
+				"color": "rgba(255, 255, 255, 0.4)"
+			},
+			{
+				"start": 11,
+				"len": 6,
+				"color": "rgba(255, 255, 255, 0.4)"
+			}
+		],
+		"stroke": {
+			"color": "#000000",
+			"em": 0.04
+		},
+		"shadow": {
+			"color": "rgba(0, 0, 0, 0.85)",
+			"blurEm": 0.2,
+			"yEm": 0.05
+		},
+		"fx": {},
+		"fontFallback": "Geologica Black"
+	},
+	{
+		"space": "frame",
+		"verticalAlign": "bottom",
+		"id": "caption-words",
+		"startMs": 1600,
+		"endMs": 2000,
+		"type": "text",
+		"content": "record the screen",
+		"position": {
+			"x": 16.665,
+			"y": 47.5
+		},
+		"size": {
+			"width": 66.67,
+			"height": 15
+		},
+		"style": {
+			"color": "#FFFFFF",
+			"backgroundColor": "transparent",
+			"fontSize": 36,
+			"fontFamily": "Inter",
+			"fontWeight": "bold",
+			"fontStyle": "normal",
+			"textDecoration": "none",
+			"textAlign": "center",
+			"textAnimation": "none"
+		},
+		"zIndex": 100001,
+		"runs": [
+			{
+				"start": 0,
+				"len": 6,
+				"color": "rgba(255, 255, 255, 0.75)"
+			},
+			{
+				"start": 7,
+				"len": 3,
+				"color": "#FFFFFF"
+			},
+			{
+				"start": 11,
+				"len": 6,
+				"color": "rgba(255, 255, 255, 0.4)"
+			}
+		],
+		"stroke": {
+			"color": "#000000",
+			"em": 0.04
+		},
+		"shadow": {
+			"color": "rgba(0, 0, 0, 0.85)",
+			"blurEm": 0.2,
+			"yEm": 0.05
+		},
+		"fx": {},
+		"fontFallback": "Geologica Black"
+	},
+	{
+		"space": "frame",
+		"verticalAlign": "bottom",
+		"id": "caption-words",
+		"startMs": 2000,
+		"endMs": 3400,
+		"type": "text",
+		"content": "record the screen",
+		"position": {
+			"x": 16.665,
+			"y": 47.5
+		},
+		"size": {
+			"width": 66.67,
+			"height": 15
+		},
+		"style": {
+			"color": "#FFFFFF",
+			"backgroundColor": "transparent",
+			"fontSize": 36,
+			"fontFamily": "Inter",
+			"fontWeight": "bold",
+			"fontStyle": "normal",
+			"textDecoration": "none",
+			"textAlign": "center",
+			"textAnimation": "none"
+		},
+		"zIndex": 100001,
+		"runs": [
+			{
+				"start": 0,
+				"len": 6,
+				"color": "rgba(255, 255, 255, 0.75)"
+			},
+			{
+				"start": 7,
+				"len": 3,
+				"color": "rgba(255, 255, 255, 0.75)"
+			},
+			{
+				"start": 11,
+				"len": 6,
+				"color": "#FFFFFF"
+			}
+		],
+		"stroke": {
+			"color": "#000000",
+			"em": 0.04
+		},
+		"shadow": {
+			"color": "rgba(0, 0, 0, 0.85)",
+			"blurEm": 0.2,
+			"yEm": 0.05
+		},
+		"fx": {},
+		"fontFallback": "Geologica Black"
+	}
+]

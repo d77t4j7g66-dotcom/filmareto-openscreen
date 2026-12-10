@@ -1,0 +1,103 @@
+/* The Motion block of the Captions pane: two rows of choices on the app's 4px grid (--sp-*). */
+
+.section {
+	margin: 0 var(--sp-4) var(--sp-3);
+	display: flex;
+	flex-direction: column;
+	gap: var(--sp-2);
+}
+
+.subLabel {
+	font: 500 12px var(--font-body);
+	color: var(--muted);
+}
+
+.row2,
+.row3 {
+	display: grid;
+	gap: var(--sp-2);
+	margin-bottom: var(--sp-2);
+}
+
+.row2 {
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.row3 {
+	grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+/* A long translation is cut with an ellipsis, never wrapped or pushed out of its column. */
+.choice {
+	padding: 0 var(--sp-2);
+	min-width: 0;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	display: block;
+	line-height: 32px;
+}
+
+.choice[aria-pressed="true"] {
+	background: color-mix(in oklab, var(--fg) 18%, transparent);
+	color: var(--fg);
+}
+
+.note {
+	margin: 0;
+	font: 400 12px/1.5 var(--font-body);
+	color: var(--muted);
+}
+
+/* The hooks of the project, one row each: time and text, family, remove. */
+.list {
+	list-style: none;
+	margin: var(--sp-2) 0 0;
+	padding: 0;
+	display: flex;
+	flex-direction: column;
+	gap: var(--sp-1);
+}
+
+.item {
+	display: flex;
+	align-items: center;
+	gap: var(--sp-2);
+	min-width: 0;
+}
+
+.itemText {
+	flex: 1 1 auto;
+	min-width: 0;
+	text-align: left;
+	background: none;
+	border: 0;
+	padding: 4px 0;
+	font: 500 12px var(--font-body);
+	color: var(--fg);
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	cursor: pointer;
+}
+
+.time {
+	color: var(--muted);
+	font-variant-numeric: tabular-nums;
+	margin-right: var(--sp-2);
+}
+
+.itemFamily {
+	flex: 0 0 auto;
+	font: 400 12px var(--font-body);
+	max-width: 96px;
+}
+
+.itemDelete {
+	flex: 0 0 auto;
+	background: none;
+	border: 0;
+	color: var(--muted);
+	cursor: pointer;
+	padding: 4px;
+}

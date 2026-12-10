@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { createStreamReader, describeFailure } from "./claude-subscription";
+import { createStreamReader, describeFailure, isSignedOutFailure } from "./claude-subscription";
 
 const lines = (...events: unknown[]) => `${events.map((e) => JSON.stringify(e)).join("\n")}\n`;
 
@@ -26,7 +26,9 @@ describe("reading Claude's stream", () => {
 				{
 					type: "user",
 					message: {
-						content: [{ type: "tool_result", tool_use_id: "t1", content: [{ type: "text", text: "{}" }] }],
+						content: [
+							{ type: "tool_result", tool_use_id: "t1", content: [{ type: "text", text: "{}" }] },
+						],
 					},
 				},
 				{ type: "result", subtype: "success", is_error: false, result: "Έγινε.", session_id: "s1" },
@@ -62,7 +64,12 @@ describe("reading Claude's stream", () => {
 					type: "user",
 					message: {
 						content: [
-							{ type: "tool_result", tool_use_id: "t", is_error: true, content: [{ type: "text", text: "no" }] },
+							{
+								type: "tool_result",
+								tool_use_id: "t",
+								is_error: true,
+								content: [{ type: "text", text: "no" }],
+							},
 						],
 					},
 				},
@@ -79,5 +86,41 @@ describe("describing a failure", () => {
 		expect(describeFailure("Not logged in · Please run /login")).toMatch(/not signed in/);
 		expect(describeFailure("API Error: 529 overloaded")).toMatch(/busy/);
 		expect(describeFailure("Something odd")).toBe("Something odd");
+	});
+});
+
+describe("a login that expired", () => {
+	it("is a sign-in failure, in Claude Code's own words", () => {
+		for (const message of [
+			"Failed to authenticate: OAuth session expired",
+			'Failed to authenticate. API Error: 401 {"type":"error"}',
+			"OAuth token has expired. Please obtain a new token or refresh your existing token.",
+			"Not logged in · Please run /login",
+		]) {
+			expect(isSignedOutFailure(message)).toBe(true);
+			expect(describeFailure(message)).toMatch(/not signed in/);
+		}
+		expect(isSignedOutFailure("You've hit your session limit")).toBe(false);
+		expect(isSignedOutFailure("API Error: 529 overloaded")).toBe(false);
+	});
+
+	it("marks the turn as signed out, so the pane can offer the sign-in", () => {
+		const reader = createStreamReader({});
+		reader.feed(
+			lines({
+				type: "result",
+				is_error: true,
+				result: "Failed to authenticate: OAuth session expired",
+			}),
+		);
+		const result = reader.finish();
+		expect(result.signedOut).toBe(true);
+		expect(result.error).toMatch(/not signed in/);
+	});
+
+	it("leaves a limit unmarked", () => {
+		const reader = createStreamReader({});
+		reader.feed(lines({ type: "result", is_error: true, result: "You've hit your session limit" }));
+		expect(reader.finish().signedOut).toBeUndefined();
 	});
 });

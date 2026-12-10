@@ -369,6 +369,101 @@ describe("CompositorViewService checks an effect's code off the main thread", ()
 	});
 });
 
+describe("CompositorViewService asks the machine which fonts are installed", () => {
+	const service = (addon: Partial<CompositorViewAddon>) =>
+		new CompositorViewService({ addon: addon as unknown as CompositorViewAddon });
+	// An addon that knows exactly one font to be missing.
+	const missingNope = (name: string) => name !== "Nope";
+
+	it("answers each name with what the addon says", () => {
+		const fontInstalled = vi.fn(missingNope);
+		expect(service({ fontInstalled }).fontsInstalled(["Nope", "Inter"])).toEqual({
+			Nope: false,
+			Inter: true,
+		});
+		expect(fontInstalled).toHaveBeenCalledWith("Nope");
+		expect(fontInstalled).toHaveBeenCalledWith("Inter");
+	});
+
+	it("answers true for every name when the addon has no fontInstalled (an older .node)", () => {
+		expect(service({}).fontsInstalled(["Nope", "Inter"])).toEqual({ Nope: true, Inter: true });
+	});
+
+	it("answers true for every name when there is no addon at all", () => {
+		// Nothing to load from an empty folder: the pure-web / dev case.
+		const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+		const noAddon = new CompositorViewService({ appRoot: os.tmpdir(), isPackaged: false });
+		expect(noAddon.hasAddon()).toBe(false);
+		expect(noAddon.fontsInstalled(["Nope", "Inter"])).toEqual({ Nope: true, Inter: true });
+		log.mockRestore();
+	});
+
+	it("never claims a font is missing because the probe broke", () => {
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+		const fontInstalled = vi.fn(() => {
+			throw new Error("native");
+		});
+		expect(service({ fontInstalled }).fontsInstalled(["Nope", "Inter"])).toEqual({
+			Nope: true,
+			Inter: true,
+		});
+		// One line for the whole call, not one per name.
+		expect(warn).toHaveBeenCalledTimes(1);
+		warn.mockRestore();
+	});
+
+	it("keeps the answer of a name the probe could answer when another one throws", () => {
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+		const fontInstalled = vi.fn((name: string) => {
+			if (name === "Broken") throw new Error("native");
+			return missingNope(name);
+		});
+		expect(service({ fontInstalled }).fontsInstalled(["Nope", "Broken", "Inter"])).toEqual({
+			Nope: false,
+			Broken: true,
+			Inter: true,
+		});
+		warn.mockRestore();
+	});
+
+	it("reads only a plain false as missing", () => {
+		const fontInstalled = vi.fn(() => undefined as unknown as boolean);
+		expect(service({ fontInstalled }).fontsInstalled(["Nope"])).toEqual({ Nope: true });
+	});
+
+	it("asks about the first 20 names and no more", () => {
+		const fontInstalled = vi.fn(() => true);
+		const names = Array.from({ length: 25 }, (_, i) => `Font ${i}`);
+		const answer = service({ fontInstalled }).fontsInstalled(names);
+		expect(Object.keys(answer)).toEqual(names.slice(0, 20));
+		expect(fontInstalled).toHaveBeenCalledTimes(20);
+		expect(fontInstalled).not.toHaveBeenCalledWith("Font 20");
+	});
+
+	it("ignores an entry that is not a string, and counts only strings towards the 20", () => {
+		const fontInstalled = vi.fn(missingNope);
+		const names = [7, "Nope", null, { toString: () => "Inter" }, "Inter", undefined] as unknown[];
+		expect(service({ fontInstalled }).fontsInstalled(names as string[])).toEqual({
+			Nope: false,
+			Inter: true,
+		});
+		expect(fontInstalled).toHaveBeenCalledTimes(2);
+	});
+
+	it("answers {} for a payload that is not a list", () => {
+		const fontInstalled = vi.fn(() => true);
+		expect(service({ fontInstalled }).fontsInstalled(undefined as unknown as string[])).toEqual({});
+		expect(service({ fontInstalled }).fontsInstalled("Inter" as unknown as string[])).toEqual({});
+		expect(fontInstalled).not.toHaveBeenCalled();
+	});
+
+	it("keeps a name that looks like an object key as an answer of its own", () => {
+		const answer = service({ fontInstalled: () => false }).fontsInstalled(["__proto__"]);
+		expect(Object.keys(answer)).toEqual(["__proto__"]);
+		expect(JSON.parse(JSON.stringify(answer))).toEqual(answer);
+	});
+});
+
 describe("ffmpegSharedBinCandidates", () => {
 	let tmpRoot: string;
 

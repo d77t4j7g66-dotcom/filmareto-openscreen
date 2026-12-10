@@ -19,6 +19,12 @@ export interface FontMetrics {
 	unitsPerEm: number;
 	/** Hauteur d'une ligne : `hhea.ascender - hhea.descender`. */
 	lineHeight: number;
+	/** `hhea.ascender`. */
+	ascent: number;
+	/** `-hhea.descender`, positive. */
+	descent: number;
+	/** `OS/2.sCapHeight`, `0` when the table is too short to hold it. */
+	capHeight: number;
 	/** La chasse du glyphe d'un point de code, `null` s'il n'est pas dans la police. */
 	advanceOf: (codePoint: number) => number | null;
 }
@@ -108,12 +114,19 @@ export function readFontMetrics(bytes: Uint8Array): FontMetrics | null {
 		if (!head || !hhea || !hmtx || !cmap) return null;
 		const unitsPerEm = view.getUint16(head.offset + 18);
 		const lineHeight = view.getInt16(hhea.offset + 4) - view.getInt16(hhea.offset + 6);
+		const ascent = view.getInt16(hhea.offset + 4);
+		const descent = -view.getInt16(hhea.offset + 6);
+		const os2 = tables.get("OS/2");
+		const capHeight = os2 && os2.length >= 90 ? view.getInt16(os2.offset + 88) : 0;
 		const metrics = view.getUint16(hhea.offset + 34);
 		const glyphOf = glyphLookup(view, cmap);
 		if (!glyphOf || !(unitsPerEm > 0) || metrics === 0) return null;
 		return {
 			unitsPerEm,
 			lineHeight,
+			ascent,
+			descent,
+			capHeight,
 			advanceOf: (codePoint) => {
 				const glyph = glyphOf(codePoint);
 				if (glyph === 0) return null;

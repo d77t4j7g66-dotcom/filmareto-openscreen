@@ -45,7 +45,7 @@ import type {
 	AxcutTrimRange,
 	AxcutZoomRegion,
 } from "@/lib/ai-edition/schema";
-import { getClipEditorSettings } from "@/lib/ai-edition/store/editorSettings";
+import { getClipEditorSettings, webcamMaskFor } from "@/lib/ai-edition/store/editorSettings";
 import { useProjectStore } from "@/lib/ai-edition/store/projectStore";
 import { useEditorSettings } from "@/lib/ai-edition/store/useEditorSettings";
 import { resolveActiveCameraTrack } from "@/lib/ai-edition/timeline/camera";
@@ -77,8 +77,10 @@ import {
 } from "@/native/webcamSizeCache";
 import { AnnotationLayer } from "./AnnotationLayer";
 import { FreeLayoutHandles } from "./FreeLayoutHandles";
+import { GraphicCollisionOverlay } from "./GraphicCollisionOverlay";
 import { NativeCompositorOverlay } from "./NativeCompositorOverlay";
 import styles from "./NewEditorShell.module.css";
+import { SafeFrameOverlay } from "./SafeFrameOverlay";
 import { type VideoSource, VirtualPreview } from "./VirtualPreview";
 import { WebcamOverlay } from "./WebcamOverlay";
 import { ZoomFocusOverlay } from "./ZoomFocusOverlay";
@@ -265,6 +267,17 @@ export function PreviewCanvas(props: PreviewCanvasProps) {
 			),
 		[activeCameraTrack, settings.webcamCropRegion, webcamSizeRevision],
 	);
+	// The camera's own upright picture, uncropped: what says whether it is portrait.
+	// biome-ignore lint/correctness/useExhaustiveDependencies: the revision re-reads the probed-size cache
+	const webcamPictureSize = useMemo(
+		() =>
+			webcamBoxSourceSize(
+				activeCameraTrack,
+				activeCameraTrack?.sourcePath ? getWebcamNativeSize(activeCameraTrack.sourcePath) : null,
+				DEFAULT_CROP_REGION,
+			),
+		[activeCameraTrack, webcamSizeRevision],
+	);
 
 	const formatFill = useMemo(() => (document ? isFormatFillActive(document) : false), [document]);
 	const layout = useMemo(() => {
@@ -275,7 +288,17 @@ export function PreviewCanvas(props: PreviewCanvasProps) {
 			settings.webcamLayoutPreset as WebcamLayoutPreset,
 			activeClipHasCamera,
 		);
-		const mask = settings.webcamMaskShape as WebcamMaskShape;
+		// The same mask the scene lays out: a portrait camera nobody gave a mask keeps its own shape.
+		// Portrait is the camera's own picture, not its crop (a legacy crop can be narrower than it).
+		const mask = webcamMaskFor(
+			{
+				webcamMaskShape: settings.webcamMaskShape,
+				webcamRoundness: settings.webcamRoundness,
+				webcamMaskChosen: settings.webcamMaskChosen,
+			},
+			webcamPictureSize,
+			preset,
+		);
 		// Padding shrinks the available content area for ALL layouts (PiP/dual/stack),
 		// through the same `paddedContentSize` the scene description uses.
 		const maxContentSize = paddedContentSize(
@@ -314,8 +337,8 @@ export function PreviewCanvas(props: PreviewCanvasProps) {
 			// Picture-in-picture only: the block layouts place and round their own camera.
 			webcamAnchor: settings.webcamAnchor,
 			webcamAspect: webcamShapeAspect(settings.webcamAspect),
-			webcamMaskShape: mask,
-			webcamRoundness: settings.webcamRoundness,
+			webcamMaskShape: mask.shape,
+			webcamRoundness: mask.roundness,
 			webcamOverlap: settings.webcamOverlap,
 			webcamStackSize: settings.webcamStackSize,
 			webcamMargin: settings.webcamMargin,
@@ -347,8 +370,10 @@ export function PreviewCanvas(props: PreviewCanvasProps) {
 		cropRegion,
 		activeClipHasCamera,
 		webcamSourceSize,
+		webcamPictureSize,
 		settings.webcamLayoutPreset,
 		settings.webcamMaskShape,
+		settings.webcamMaskChosen,
 		settings.webcamSizePreset,
 		settings.webcamAnchor,
 		settings.webcamAspect,
@@ -586,6 +611,11 @@ export function PreviewCanvas(props: PreviewCanvasProps) {
 			    hitbox) still render on top as normal DOM so they stay clickable. No more
 			    dual preview path. */}
 			<NativeCompositorOverlay />
+			<SafeFrameOverlay aspectValue={resolveAspectRatioValue(document, settings.aspectRatio)} />
+			<GraphicCollisionOverlay
+				aspectValue={resolveAspectRatioValue(document, settings.aspectRatio)}
+				playing={isPlaying}
+			/>
 			{layout?.screenRect ? (
 				<div className={styles.screenStage} style={screenStyle}>
 					{(() => {

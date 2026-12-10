@@ -88,6 +88,16 @@ pub fn segmentation_runtime_available() -> bool {
     openscreen_compositor::segmentation::runtime_available()
 }
 
+/// Whether the compositor can draw the font `name`, for the Captions pane's font picker and its
+/// missing-font note: a family the app ships, or a font the machine has. macOS asks CoreText
+/// rather than guessing. Windows and Linux cannot ask the OS and draw the fallback for every family
+/// that does not ship in text that carries a fallback (the text of a look does), so such a name
+/// answers `false` there. Cheap (one font lookup), so it is sync.
+#[napi]
+pub fn font_installed(name: String) -> bool {
+    openscreen_compositor::text_fonts::system_font_installed(&name)
+}
+
 pub struct SegmentFrameTask {
     model_path: String,
     rgba: Vec<u8>,

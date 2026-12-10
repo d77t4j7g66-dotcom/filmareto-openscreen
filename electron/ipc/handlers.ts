@@ -24,6 +24,7 @@ import {
 	isAxcutDocumentFile,
 	parseDocumentFile,
 } from "../../src/lib/ai-edition/schema";
+import type { QuarterTurns } from "../../src/lib/camRotation";
 import type { CliSourcesResult } from "../../src/lib/cliContracts";
 import { pickRecordingSource } from "../../src/lib/cliSourcePick";
 import {
@@ -54,6 +55,13 @@ import {
 } from "../../src/native/contracts";
 import { PRODUCT_NAME } from "../about";
 import {
+	type McpLaunch,
+	workspaceFiles,
+	workspaceFolder,
+	workspaceStatus,
+	writeWorkspace,
+} from "../ai-edition/ai-workspace";
+import {
 	compactSessionNow,
 	configureChatPersistence,
 	createSession,
@@ -74,14 +82,17 @@ import { AppSettingsStore } from "../app-settings";
 import { createRunnerHost } from "../cli/runnerHost";
 import { hideCountdownOverlay } from "../countdownOverlay";
 import { isDiagnosticModeEnabled, mainLogBuffer } from "../diagnostics/main-log-buffer";
+import { graphicsService } from "../graphics";
 import { mainT } from "../i18n";
 import { getInstallChannel } from "../install-channel";
+import { LooksStore } from "../looks/looksStore";
 import {
 	DEFAULT_RECORDINGS_DIR,
 	getRecordingsDirInfo,
 	RECORDINGS_DIR,
 	setRecordingsDir,
 } from "../main";
+import { appChannelLastConnectedAt } from "../mcp/app-channel";
 import { createAppRecorder, pickTakePrefs, takePrefs } from "../mcp/app-recorder";
 import { EditorDocumentHost } from "../mcp/editor-document-host";
 import { openVideoInHiddenWindow } from "../mcp/hidden-video";
@@ -101,6 +112,7 @@ import { relinkProjectMedia } from "../media/projectMediaRelinker";
 import { detectFrozenSpans, type ScreenActivityResult } from "../media/screenActivity";
 import {
 	analyseTalkingHead,
+	asQuarterTurns,
 	createFaceTrackLooks,
 	findFace,
 	hearSpans,
@@ -194,9 +206,11 @@ import {
 	shouldEnumerateRecordingSources,
 	shouldPersistSelectedSource,
 } from "../recording-source-settings";
+import { storeSessionRotations } from "../recordingRotation";
 import { buildResolveExport } from "../resolve-export/build";
 import { handleExportForResolve, type ResolveExportIpcDeps } from "../resolve-export/ipc";
 import { getSttManager } from "../stt";
+import type { WhisperSize } from "../stt/modelManager";
 import {
 	nativeHelperPath,
 	teleprompterCameraChanged,
@@ -764,6 +778,12 @@ export interface RecordingPrefs {
 	camDeviceName: string | null;
 	/** Capture resolution for the camera. See WEBCAM_QUALITY_PRESETS. */
 	camQuality: WebcamQualityId;
+	/**
+	 * Clockwise quarter turns that make the chosen camera's picture upright (a camera on its side
+	 * delivers a sideways one). Kept per camera name; this is the chosen camera's. See
+	 * `RecordingPreferences.camRotation`.
+	 */
+	camRotation: QuarterTurns;
 	systemAudioEnabled: boolean;
 	cursorCaptureMode: CursorCaptureMode;
 	hideDesktopIcons: boolean;
@@ -782,6 +802,7 @@ const defaultRecordingPrefs: RecordingPrefs = {
 	camDeviceId: null,
 	camDeviceName: null,
 	camQuality: DEFAULT_WEBCAM_QUALITY,
+	camRotation: 0,
 	systemAudioEnabled: false,
 	cursorCaptureMode: "editable-overlay",
 	hideDesktopIcons: false,
@@ -1935,6 +1956,10 @@ async function loadRecordedSessionForVideoPath(
 async function resolveMediaLinksForVideo(videoPath: string): Promise<{
 	webcamVideoPath?: string;
 	webcamOffsetMs?: number;
+	/** The recorder's turn of the camera file (see `RecordingSession.webcamRotation`). */
+	webcamRotation?: QuarterTurns;
+	/** The recorder's turn of `videoPath` itself, for a take that is the camera. */
+	screenRotation?: QuarterTurns;
 	cursorTelemetryPath?: string;
 	resolvedVia: "sidecar" | "fingerprint" | "none";
 }> {
@@ -1945,7 +1970,12 @@ async function resolveMediaLinksForVideo(videoPath: string): Promise<{
 		.then(() => true)
 		.catch(() => false);
 
-	if (session?.webcamVideoPath || hasCursorTelemetry) {
+	// Only the take's own file is turned by `screenRotation`: this may be its camera's path.
+	const screenRotation =
+		session?.screenRotation && normalizePath(session.screenVideoPath) === normalizePath(videoPath)
+			? session.screenRotation
+			: undefined;
+	if (session?.webcamVideoPath || hasCursorTelemetry || screenRotation) {
 		// Opportunistic backfill so the link survives a later move even if this
 		// recording predates the registry, or if its sidecar doesn't travel with it.
 		await registerMediaLinks(DEFAULT_RECORDINGS_DIR, videoPath, {
@@ -1961,8 +1991,10 @@ async function resolveMediaLinksForVideo(videoPath: string): Promise<{
 				? {
 						webcamVideoPath: session.webcamVideoPath,
 						webcamOffsetMs: session.webcamOffsetMs ?? 0,
+						...(session.webcamRotation ? { webcamRotation: session.webcamRotation } : {}),
 					}
 				: {}),
+			...(screenRotation ? { screenRotation } : {}),
 			...(hasCursorTelemetry ? { cursorTelemetryPath } : {}),
 			resolvedVia: "sidecar",
 		};
@@ -2093,6 +2125,15 @@ export function registerIpcHandlers(
 	};
 	const sameSelectedSource = (left: SelectedSource | null, right: SelectedSource | null) =>
 		left?.id === right?.id && left?.name === right?.name && left?.display_id === right?.display_id;
+
+	// The Whisper model the next transcription loads ("small" or "medium"). Stored in the app
+	// settings and read by the main process when a transcription starts, so the renderer only
+	// asks for the stored value and writes a new one; the write answers with what was stored.
+	ipcMain.handle("get-transcription-model", () => appSettings.getSnapshot().transcriptionModel);
+	ipcMain.handle(
+		"set-transcription-model",
+		(_event, size: WhisperSize) => appSettings.setTranscriptionModel(size).transcriptionModel,
+	);
 
 	// Issue #738: the renderer's `navigator.clipboard.writeText` is always denied
 	// here (NotAllowedError: Write permission denied — Electron withholds the
@@ -4787,35 +4828,77 @@ export function registerIpcHandlers(
 	// A talking head's loudness and eye line, for its edit (see lib/ai-edition/timeline/yapping).
 	ipcMain.handle(
 		"analyse-talking-head",
-		async (_, filePath: string, durationSec: number): Promise<TalkingHeadAnalysis> => {
+		async (
+			_,
+			filePath: string,
+			durationSec: number,
+			rotation?: unknown,
+		): Promise<TalkingHeadAnalysis> => {
 			const normalizedPath = readableApprovedPath(filePath);
 			if (!normalizedPath) return { success: false, message: "File path is not approved" };
-			return analyseTalkingHead(normalizedPath, durationSec, nativeHelperPath());
+			return analyseTalkingHead(
+				normalizedPath,
+				durationSec,
+				nativeHelperPath(),
+				asQuarterTurns(rotation),
+			);
 		},
 	);
 
 	ipcMain.handle("claude-status", () => claudeStatus());
 	ipcMain.handle("claude-sign-in", () => claudeSignIn());
 
-	ipcMain.handle("find-face", async (_, filePath: string, durationSec: number) => {
-		const normalizedPath = readableApprovedPath(filePath);
-		const helper = nativeHelperPath();
-		return normalizedPath && helper ? findFace(normalizedPath, durationSec, helper) : null;
+	// "Connect AI": the folder the user opens in their own AI app (ai-workspace.ts).
+	const mcpLaunch = (): McpLaunch =>
+		app.isPackaged
+			? { command: process.execPath, args: ["mcp"] }
+			: { command: process.execPath, args: [app.getAppPath(), "mcp"] };
+	const aiWorkspaceFolder = () => workspaceFolder(app.getPath("documents"), app.getName());
+	ipcMain.handle("ai-workspace-status", () =>
+		workspaceStatus(aiWorkspaceFolder(), mcpLaunch(), app.getName(), appChannelLastConnectedAt()),
+	);
+	ipcMain.handle("ai-workspace-write", () => {
+		const folder = aiWorkspaceFolder();
+		return writeWorkspace(
+			folder,
+			workspaceFiles({ appName: app.getName(), folder, launch: mcpLaunch() }),
+		);
 	});
+	ipcMain.handle("ai-workspace-open", async () => {
+		const error = await shell.openPath(aiWorkspaceFolder());
+		return error === "";
+	});
+
+	ipcMain.handle(
+		"find-face",
+		async (_, filePath: string, durationSec: number, rotation?: unknown) => {
+			const normalizedPath = readableApprovedPath(filePath);
+			const helper = nativeHelperPath();
+			return normalizedPath && helper
+				? findFace(normalizedPath, durationSec, helper, asQuarterTurns(rotation))
+				: null;
+		},
+	);
 
 	// The face over a camera picture, or null (none found); undefined when it could not be looked
 	// for (no helper on this system, or the pictures failed), so a later run can try again; "busy"
 	// while a take is recording.
 	ipcMain.handle(
 		"find-face-track",
-		async (_, filePath: string, durationSec: number, offsetSec?: number) => {
+		async (_, filePath: string, durationSec: number, offsetSec?: number, rotation?: unknown) => {
 			const normalizedPath = readableApprovedPath(filePath);
 			const helper = nativeHelperPath();
 			if (!normalizedPath || !helper) return undefined;
 			// A take is being recorded: the look waits, and is asked for again afterwards. One that
 			// starts later is stopped by it (`setAppRecording`), with the same answer.
 			if (appRecording) return "busy";
-			return faceTrackLooks.look(normalizedPath, durationSec, helper, offsetSec);
+			return faceTrackLooks.look(
+				normalizedPath,
+				durationSec,
+				helper,
+				offsetSec,
+				asQuarterTurns(rotation),
+			);
 		},
 	);
 
@@ -5299,8 +5382,25 @@ export function registerIpcHandlers(
 		return setCurrentVideoPath(path);
 	});
 
-	ipcMain.handle("set-current-recording-session", (_, session: RecordingSession | null) => {
+	ipcMain.handle("set-current-recording-session", async (_, session: RecordingSession | null) => {
 		const normalizedSession = normalizeRecordingSession(session);
+		// The recorder window hands the take over with the turn it gave the camera. The take's
+		// manifest was written before that, and the editor links the camera from the manifest.
+		if (
+			normalizedSession &&
+			(normalizedSession.webcamRotation || normalizedSession.screenRotation)
+		) {
+			if (isPathAllowed(normalizedSession.screenVideoPath)) {
+				await storeSessionRotations(
+					sessionManifestPathForVideo(normalizedSession.screenVideoPath),
+					normalizedSession,
+				);
+			} else {
+				console.warn(
+					`[recording-rotation] the camera turn was not stored: ${normalizedSession.screenVideoPath} is not an approved path`,
+				);
+			}
+		}
 		setCurrentRecordingSessionState(normalizedSession);
 		currentVideoPath = normalizedSession?.screenVideoPath ?? null;
 		currentProjectPath = null;
@@ -5331,6 +5431,8 @@ export function registerIpcHandlers(
 			success: boolean;
 			webcamVideoPath?: string;
 			offsetMs?: number;
+			webcamRotation?: QuarterTurns;
+			screenRotation?: QuarterTurns;
 			error?: string;
 		}> => {
 			try {
@@ -5339,13 +5441,20 @@ export function registerIpcHandlers(
 					return { success: false, error: "Video path has not been approved" };
 				}
 				const resolution = await resolveMediaLinksForVideo(normalized);
-				if (!resolution.webcamVideoPath) {
+				// A camera-only take has no camera file beside it, but may have been turned.
+				if (!resolution.webcamVideoPath && !resolution.screenRotation) {
 					return { success: false, error: "No camera attached to this recording" };
 				}
 				return {
 					success: true,
-					webcamVideoPath: resolution.webcamVideoPath,
-					offsetMs: resolution.webcamOffsetMs ?? 0,
+					...(resolution.webcamVideoPath
+						? {
+								webcamVideoPath: resolution.webcamVideoPath,
+								offsetMs: resolution.webcamOffsetMs ?? 0,
+								...(resolution.webcamRotation ? { webcamRotation: resolution.webcamRotation } : {}),
+							}
+						: {}),
+					...(resolution.screenRotation ? { screenRotation: resolution.screenRotation } : {}),
 				};
 			} catch (err) {
 				return {
@@ -5440,6 +5549,9 @@ export function registerIpcHandlers(
 		path.join(app.getPath("documents"), `${PRODUCT_NAME} Presets`),
 	);
 
+	// The owner's own looks: one file in the app's data folder, one instance for the same reason.
+	const looksStore = new LooksStore(path.join(app.getPath("userData"), "looks.json"));
+
 	// One instance each, not one per call. DocumentService serialises saves of a
 	// project through a per-INSTANCE queue (see its writeProject comment — this
 	// race destroyed two real project files), so a second instance means a second
@@ -5524,6 +5636,7 @@ export function registerIpcHandlers(
 		cursor: agentCursorTelemetryReader,
 		cameraSegmentation: () => loudnessService.probeSegmentation(),
 		checkShaderEffect: (code, params) => loudnessService.checkShaderEffect(code, params),
+		looks: looksStore,
 		// The editor's own engine, in this process: `openscreen mcp` transcribes without the app.
 		transcribe: (request) => getSttManager().transcribe(request),
 		version: app.getVersion(),
@@ -5634,6 +5747,7 @@ export function registerIpcHandlers(
 		documents: aiEditionDocuments,
 		openVideo: openVideoInHiddenWindow,
 		renderFrames: (...args) => loudnessService.renderFrames(...args),
+		graphics: graphicsService,
 		readCursor: async (videoPath) => (await readCursorTelemetryFile(videoPath)).samples,
 		// Never overriding the switch: setPointerTrack is refused while MCP edits is off.
 		runTool: mcpRunTool,
@@ -5707,12 +5821,14 @@ export function registerIpcHandlers(
 			},
 		}),
 		getStylePresets: () => stylePresets,
+		getLooks: () => looksStore,
 		getAiEditionLlmConfig,
 		runAiEditionChat: (projectId, sessionId, message, document, sink) =>
 			runChat(projectId, sessionId, message, getAiEditionLlmConfig(), document, sink, {
 				cursor: agentCursorTelemetryReader,
 				cameraSegmentation: () => loudnessService.probeSegmentation(),
 				checkShaderEffect: (code, params) => loudnessService.checkShaderEffect(code, params),
+				looks: looksStore,
 				claude: {
 					folder: path.join(app.getPath("userData"), "claude-chat"),
 					appBinary: process.execPath,
@@ -5772,7 +5888,7 @@ export function registerIpcHandlers(
 			}
 		},
 		mcpController,
-		mcpAppChannel: { deps: mcpToolDeps, runTool: mcpRunTool },
+		mcpAppChannel: { deps: mcpToolDeps, runTool: mcpRunTool, graphics: graphicsService },
 		agentServices: {
 			mcpToolDeps,
 			documents: aiEditionDocuments,

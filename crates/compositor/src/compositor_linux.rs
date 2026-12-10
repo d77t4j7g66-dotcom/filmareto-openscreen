@@ -3074,7 +3074,12 @@ impl Compositor {
                             color,
                             background,
                             font_size_px: text.font_size_rel * (anchor[3] * rh),
-                            font_family: text.font_family.clone(),
+                            // Not shipped: the fallback the text asks for, if any (`drawn_family`).
+                            font_family: crate::text_fonts::drawn_family(
+                                &text.font_family,
+                                text.font_fallback.as_deref(),
+                            )
+                            .to_owned(),
                             bold: text.font_weight == "bold",
                             italic: text.font_style == "italic",
                             underline: text.text_decoration == "underline",

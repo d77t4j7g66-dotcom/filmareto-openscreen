@@ -8,7 +8,20 @@ bool isUsable(const WebcamFormat& format) {
     return format.width > 0 && format.height > 0;
 }
 
+// The target is a box with no orientation: a mode fits when its long side is
+// within the target's long side and its short side within the target's short
+// side. A camera held upright (1080x1920) is judged like its landscape twin
+// (1920x1080) against the same landscape preset; comparing width to width and
+// height to height would leave out most portrait modes.
 bool fitsTarget(const WebcamFormat& format, int targetWidth, int targetHeight) {
+    return std::max(format.width, format.height) <= std::max(targetWidth, targetHeight) &&
+           std::min(format.width, format.height) <= std::min(targetWidth, targetHeight);
+}
+
+// Fits the target as listed: width within its width, height within its height. Before portrait
+// cameras this was the whole rule, so where a mode and its turned twin (1920x1080 and 1080x1920)
+// tie, the one that fits this way is the one a landscape camera always got.
+bool fitsAsListed(const WebcamFormat& format, int targetWidth, int targetHeight) {
     return format.width <= targetWidth && format.height <= targetHeight;
 }
 
@@ -68,8 +81,20 @@ WebcamFormat chooseWebcamFormat(
         return isUsable(format) && (!anyDecodable || decodable(format, targetFps));
     };
 
+    // A camera with a landscape (or square) mode that fits as listed is judged as before
+    // portrait cameras, width against width and height against height, even beside a larger
+    // portrait mode or one at a better rate. Only a camera with nothing of the kind (a portrait
+    // camera) has its modes judged orientation-free.
+    const bool listedOnly = std::any_of(available.begin(), available.end(), [&](const WebcamFormat& format) {
+        return eligible(format) && fitsAsListed(format, targetWidth, targetHeight) && format.width >= format.height;
+    });
+    const auto fits = [&](const WebcamFormat& format) {
+        return listedOnly ? fitsAsListed(format, targetWidth, targetHeight)
+                          : fitsTarget(format, targetWidth, targetHeight);
+    };
+
     const bool anyFits = std::any_of(available.begin(), available.end(), [&](const WebcamFormat& format) {
-        return eligible(format) && fitsTarget(format, targetWidth, targetHeight);
+        return eligible(format) && fits(format);
     });
 
     const WebcamFormat* best = nullptr;
@@ -80,7 +105,7 @@ WebcamFormat chooseWebcamFormat(
         // Once anything fits, oversized modes are out of the running entirely.
         // With nothing fitting we rank the oversized modes instead, smallest
         // first, so the scaler has the least work to do.
-        if (anyFits != fitsTarget(format, targetWidth, targetHeight)) {
+        if (anyFits != fits(format)) {
             continue;
         }
         if (best == nullptr) {
@@ -98,6 +123,14 @@ WebcamFormat chooseWebcamFormat(
         if (pixels(format) != pixels(*best)) {
             const bool wins = anyFits ? pixels(format) > pixels(*best) : pixels(format) < pixels(*best);
             if (wins) {
+                best = &format;
+            }
+            continue;
+        }
+        // A mode and its turned twin: the one that fits as listed, as before portrait cameras.
+        const bool fitsListed = fitsAsListed(format, targetWidth, targetHeight);
+        if (fitsListed != fitsAsListed(*best, targetWidth, targetHeight)) {
+            if (fitsListed) {
                 best = &format;
             }
             continue;

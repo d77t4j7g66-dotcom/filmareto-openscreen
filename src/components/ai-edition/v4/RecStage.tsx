@@ -10,25 +10,29 @@ import {
 	Mic as MicOn,
 	MonitorSmartphone,
 	MousePointer2,
+	RotateCcw,
+	RotateCw,
 	Volume2,
 	VolumeX,
 	ZoomIn,
 } from "lucide-react";
-import { type ReactNode, useEffect, useId, useRef, useState } from "react";
+import { type CSSProperties, type ReactNode, useEffect, useId, useRef, useState } from "react";
 import { toast } from "sonner";
 import { AudioLevelMeter } from "@/components/ui/audio-level-meter";
 import { Tooltip } from "@/components/ui/tooltip";
 import { useScopedT } from "@/contexts/I18nContext";
 import { useAudioLevelMeter } from "@/hooks/useAudioLevelMeter";
 import { useCameraDevices } from "@/hooks/useCameraDevices";
+import { useCameraPreviewShape } from "@/hooks/useCameraPreviewShape";
 import { useCameraPreviewStream } from "@/hooks/useCameraPreviewStream";
 import { useEditableCursorAvailable } from "@/hooks/useEditableCursorAvailable";
 import { useMicrophoneDevices } from "@/hooks/useMicrophoneDevices";
 import { usePortalOwnsSource } from "@/hooks/usePortalOwnsSource";
 import { canTurnCameraOn } from "@/lib/cameraAvailability";
+import { type QuarterTurns, quarterTurnsFrom, turnCamRotationAsSeen } from "@/lib/camRotation";
 import { canTurnMicrophoneOn } from "@/lib/microphoneAvailability";
 import { readCameraOnly, writeCameraOnly } from "@/lib/recordingMode";
-import { canRecordMicrophone, getPlatform } from "@/utils/platformUtils";
+import { canRecordMicrophone, canRotateCamera, getPlatform } from "@/utils/platformUtils";
 import { TeleprompterFields } from "../../launch/TeleprompterWindow";
 import styles from "./EditorShellV4.module.css";
 
@@ -46,6 +50,8 @@ interface RecordingPrefsState {
 	micGainDb: number;
 	autoZoomEnabled: boolean;
 	camQuality?: "1080p" | "1440p" | "2160p";
+	/** The turn that makes the chosen camera upright; kept per camera name by the main process. */
+	camRotation?: QuarterTurns;
 }
 
 const DEFAULT_PREFS: RecordingPrefsState = {
@@ -243,6 +249,29 @@ export function RecStage({
 	useEffect(() => {
 		if (cameraVideoRef.current) cameraVideoRef.current.srcObject = cameraStream;
 	}, [cameraStream]);
+	// The turn is shown where it can be recorded: a take is only stamped as turned on a system that
+	// can draw it so (`canRotateCamera`).
+	const rotationSupported = canRotateCamera();
+	const cameraRotation = rotationSupported ? quarterTurnsFrom(prefs.camRotation) : 0;
+	const quarterTurn = cameraRotation === 90 || cameraRotation === 270;
+	// After the effect above, so the element has its stream before it is asked what shape it is.
+	const cameraShape = useCameraPreviewShape(
+		cameraVideoRef,
+		prefs.camEnabled ? cameraStream : null,
+		cameraRotation,
+	);
+	const turnCamera = (direction: "left" | "right") => {
+		// The turn is kept per camera NAME. A camera chosen only by the enumeration's default has
+		// no name stored yet: it goes with the turn, or the turn would be kept under "no camera".
+		const label = camDevices.devices.find(
+			(device) => device.deviceId === camDevices.selectedDeviceId,
+		)?.label;
+		updatePrefs({
+			// The preview above is a mirror: the arrow's way on screen (`turnCamRotationAsSeen`).
+			camRotation: turnCamRotationAsSeen(cameraRotation, direction, true),
+			...(prefs.camDeviceName || !label ? {} : { camDeviceName: label }),
+		});
+	};
 
 	// ── capture source (screen/window) ──────────────────────────────
 	const [source, setSource] = useState<ProcessedDesktopSource | null>(null);
@@ -382,7 +411,10 @@ export function RecStage({
 			<div className={styles.recCols}>
 				<div className={styles.recLeftCol}>
 					<div className={styles.recPreviewCol}>
-						<div className={styles.recPreviewFrame}>
+						<div
+							className={`${styles.recPreviewFrame} ${quarterTurn ? styles.recPreviewFrameQuarter : ""}`}
+							style={cameraShape.style}
+						>
 							{prefs.camEnabled ? (
 								cameraStream ? (
 									<video
@@ -390,7 +422,8 @@ export function RecStage({
 										autoPlay
 										muted
 										playsInline
-										className={styles.recCameraVideo}
+										className={`${styles.recCameraVideo} ${quarterTurn ? styles.recCameraVideoQuarter : ""} ${cameraShape.portrait ? styles.recCameraVideoPortrait : ""}`}
+										style={{ "--cam-turn": `${cameraRotation}deg` } as CSSProperties}
 									/>
 								) : cameraError ? (
 									<div className={styles.recPreviewPlaceholder}>
@@ -629,6 +662,45 @@ export function RecStage({
 										</button>
 									))}
 								</div>
+							</div>
+						) : null}
+
+						{/* A camera on its side delivers a sideways picture: this turns it upright, here and in
+						    the take. Not offered where a turned camera cannot be shown. */}
+						{prefs.camEnabled ? (
+							<div className={styles.recRow}>
+								<div className={styles.recRowLabel}>{t("studio.cameraRotate")}</div>
+								{rotationSupported ? (
+									<div
+										className={styles.recRotate}
+										role="group"
+										aria-label={t("studio.cameraRotate")}
+									>
+										<button
+											type="button"
+											aria-label={t("studio.cameraRotateLeft")}
+											title={t("studio.cameraRotateLeft")}
+											data-testid="rec-camera-rotate-left"
+											onClick={() => turnCamera("left")}
+										>
+											<RotateCcw size={14} />
+										</button>
+										<span data-testid="rec-camera-rotation-angle">{cameraRotation}°</span>
+										<button
+											type="button"
+											aria-label={t("studio.cameraRotateRight")}
+											title={t("studio.cameraRotateRight")}
+											data-testid="rec-camera-rotate-right"
+											onClick={() => turnCamera("right")}
+										>
+											<RotateCw size={14} />
+										</button>
+									</div>
+								) : (
+									<span className={styles.recRowMuted}>
+										{t("studio.cameraRotationUnsupported")}
+									</span>
+								)}
 							</div>
 						) : null}
 

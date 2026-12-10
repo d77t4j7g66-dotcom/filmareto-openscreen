@@ -5,7 +5,6 @@ import { documentSchema } from "../../../src/lib/ai-edition/schema";
 import type {
 	AiEditionAssetResult,
 	AiEditionCaptionReadResult,
-	AiEditionCaptionTranslateResult,
 	AiEditionChatBudget,
 	AiEditionChatCompactResult,
 	AiEditionChatMessage,
@@ -21,10 +20,6 @@ import type {
 	AiEditionProjectSummary,
 } from "../../../src/native/contracts";
 import { readCaptions } from "../../ai-edition/caption-reader";
-import {
-	type CaptionTranslateSegment,
-	translateCaptionSegments,
-} from "../../ai-edition/caption-translate";
 import type { ChatEventSink } from "../../ai-edition/chat-service";
 import type { DocumentService } from "../../ai-edition/document-service";
 import type { LlmConfigStore, LlmCredential } from "../../ai-edition/llm-config-store";
@@ -38,6 +33,7 @@ import {
 } from "../../ai-edition/llm-provider-auth";
 import { PROVIDER_DEFINITIONS } from "../../ai-edition/provider-registry";
 import type { McpController } from "../../mcp/mcp-controller";
+import { checkSpelling } from "../../spell/spellHelper";
 
 export interface AiEditionServiceOptions {
 	documents: DocumentService;
@@ -426,19 +422,22 @@ export class AiEditionService {
 	}
 
 	/**
-	 * Translate transcript segments for the caption layer, using whichever
-	 * provider/model the chat is already configured with. Returns a plain
-	 * `segmentId → text` map: the caller writes it into the document's caption
-	 * translation layer, so nothing here can touch the transcript SSOT.
+	 * One pass of Claude (the user's plan) over the words as they were spoken: the key words, the
+	 * emoji and the spelling fixes. It answers; the caller writes. Nothing here can touch the
+	 * transcript.
 	 */
 	async captionsRead(
 		words: Array<{ at: number; text: string }>,
 	): Promise<AiEditionCaptionReadResult> {
 		const { askClaude } = await import("../../ai-edition/claude-subscription");
+		let signedOut = false;
 		try {
 			const reading = await readCaptions(words, async (systemPrompt, userPrompt) => {
 				const reply = await askClaude(userPrompt, systemPrompt, join(tmpdir(), "filmareto-claude"));
-				if (reply.error) throw new Error(reply.error);
+				if (reply.error) {
+					signedOut = reply.signedOut === true;
+					throw new Error(reply.error);
+				}
 				return reply.text;
 			});
 			return { success: true, ...reading };
@@ -449,25 +448,19 @@ export class AiEditionService {
 				emoji: {},
 				fixes: [],
 				error: error instanceof Error ? error.message : String(error),
+				...(signedOut ? { signedOut: true } : {}),
 			};
 		}
 	}
 
-	async captionsTranslate(input: {
-		segments: CaptionTranslateSegment[];
-		targetLanguage: string;
-		sourceLanguage?: string;
-	}): Promise<AiEditionCaptionTranslateResult> {
-		const { askClaude } = await import("../../ai-edition/claude-subscription");
-		return translateCaptionSegments({
-			segments: input.segments,
-			targetLanguage: input.targetLanguage,
-			sourceLanguage: input.sourceLanguage,
-			ask: async (systemPrompt, userPrompt) => {
-				const reply = await askClaude(userPrompt, systemPrompt, join(tmpdir(), "filmareto-claude"));
-				if (reply.error) throw new Error(reply.error);
-				return reply.text;
-			},
-		});
+	/**
+	 * Which of the words the Greek dictionary rejects (`electron/spell`). Nothing here fails the
+	 * pane: a payload that is not a list of words, an empty one and a helper that does not work all
+	 * answer `{}`, and what is not a string is dropped. The caps on the words are the helper's.
+	 */
+	async checkSpelling(words: unknown): Promise<Record<string, string[]>> {
+		if (!Array.isArray(words)) return {};
+		const strings = words.filter((word): word is string => typeof word === "string");
+		return strings.length === 0 ? {} : checkSpelling(strings);
 	}
 }

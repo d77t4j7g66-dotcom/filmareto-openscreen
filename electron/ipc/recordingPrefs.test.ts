@@ -20,6 +20,7 @@ const defaults: RecordingPrefs = {
 	camDeviceId: null,
 	camDeviceName: null,
 	camQuality: "2160p",
+	camRotation: 0,
 	systemAudioEnabled: false,
 	cursorCaptureMode: "editable-overlay",
 	hideDesktopIcons: false,

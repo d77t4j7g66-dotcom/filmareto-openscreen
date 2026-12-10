@@ -35,13 +35,17 @@ import { lockPipSource } from "@/lib/ai-edition/annotations/pip";
 import {
 	captionCuesToTextRegions,
 	captionFaceGuard,
-	deriveCaptionCues,
+	captionFloorFor,
+	deriveCaptionAndGraphicLayers,
+	emphasisRegions,
 	getCaptionSettings,
 	getCaptionTranslations,
+	graphicRegions,
 } from "@/lib/ai-edition/captions";
 import type { CaptionTextRegion } from "@/lib/ai-edition/captions/cues";
 import { clickSoundForDocument } from "@/lib/ai-edition/clickSound";
 import { collapseTracksToPills, trackGroupId } from "@/lib/ai-edition/document/audioTracks";
+import { clipRotations } from "@/lib/ai-edition/document/cameraRotation";
 import { mainTakeIsCamera } from "@/lib/ai-edition/document/cameraTake";
 import { cameraZoomDefaultFocus } from "@/lib/ai-edition/document/cameraZooms";
 import { fillPositionApplies } from "@/lib/ai-edition/document/framePosition";
@@ -57,12 +61,14 @@ import {
 	readSpeedRegions,
 	resolvePlaybackSegments,
 } from "@/lib/ai-edition/document/timeline";
+import { readProjectLook } from "@/lib/ai-edition/looks/read";
 import type { AxcutAudioTrack, AxcutClip, AxcutDocument } from "@/lib/ai-edition/schema";
 import { nativeShaderEffectValue } from "@/lib/ai-edition/shaderEffects";
 import {
 	type EditorSettingsSnapshot,
 	getClipEditorSettings,
 	getEditorSettings,
+	webcamMaskFor,
 } from "@/lib/ai-edition/store/editorSettings";
 import { assetCameraSource } from "@/lib/ai-edition/timeline/camera";
 import { resolveClipSourceEndSec } from "@/lib/ai-edition/timeline/clipDuration";
@@ -256,6 +262,8 @@ export interface SceneAnnotation {
 	y: number;
 	w: number;
 	h: number;
+	/** Drawn behind the speaker: under the camera's person, over everything else. */
+	behind?: boolean;
 	/** Paint order among annotations; the compositor draws ascending. */
 	zIndex: number;
 	/** Present for `kind: "text"`. Colours are CSS strings, parsed native-side like the
@@ -272,6 +280,10 @@ export interface SceneAnnotation {
 		 *  hold a caption still and still shrink its text with the padding slider. */
 		fontSizeRel: number;
 		fontFamily: string;
+		/** A shipped family to draw when `fontFamily` is a font that is not installed on the Mac.
+		 *  Present only for a caption of a look; every other text omits it and is drawn in a
+		 *  family that ships. */
+		fontFallback?: string;
 		fontWeight: "normal" | "bold";
 		fontStyle: "normal" | "italic";
 		textDecoration: "none" | "underline";
@@ -282,6 +294,15 @@ export interface SceneAnnotation {
 		 *  edges as it grows, which made a subtitle drift every time its text wrapped. */
 		verticalAlign?: "top" | "center" | "bottom";
 		animation: string | null;
+		/** How long `animation` takes to come in, and to go out, in milliseconds. Present only for a
+		 *  caption of an eased look, whose subtitle comes in over a few frames: the compositor's
+		 *  own lengths (700 ms in, 300 ms out) are too slow for it. `0` is no motion at that end,
+		 *  and is sent as `0`: a missing length is the compositor's own. */
+		animationMs?: number;
+		animationOutMs?: number;
+		/** `"difference"`: the word inverts what is behind it (macOS only; white text). Omitted
+		 *  for every other text, which draws as it always did. */
+		blend?: "difference";
 	};
 	/** Present for `kind: "image"` — the authored `imageContent` (path or data URI). */
 	imagePath?: string;
@@ -386,6 +407,9 @@ export interface SceneLayout {
 	webcamCutoutLine?: number | null;
 	/** 0..1 opacity of the camera's drop shadow. */
 	webcamShadow?: number;
+	/** The stroke around the camera, as a fraction of the frame's short side. Absent: none. */
+	webcamBorderFrac?: number;
+	webcamBorderColor?: string;
 	/**
 	 * Screen rect resolved by the app (= `computeCompositeLayout(...).screenRect`, same
 	 * fractions-of-the-output-frame convention as `webcamRect`). Already padded and
@@ -719,7 +743,8 @@ export interface SceneDescription {
  * could not carry alpha, and preview and export drifted apart.
  */
 export interface SceneWebcamEffect {
-	mode: WebcamBackgroundMode;
+	/** `"matte"`: the camera as filmed, the mask kept for the graphics behind the speaker. */
+	mode: WebcamBackgroundMode | "matte";
 	/** 0..1, only meaningful for "blur". */
 	blurIntensity: number;
 	/** Background behind the subject for "custom", parsed like `settings.wallpaper`. */
@@ -765,7 +790,8 @@ type AnnotationTextStyleWithFx = {
 
 /** What an image's `textAnimation` asks of the compositor; the rest leave an image as it was. */
 function captionTextExtras(region: unknown) {
-	const { runs, stroke, shadow, fx, style } = region as Partial<CaptionTextRegion>;
+	const { runs, stroke, shadow, fx, style, animationMs, animationOutMs, blend } =
+		region as Partial<CaptionTextRegion>;
 	// A title carries the same effects in its own stored style.
 	const title = style as (AnnotationTextStyleWithFx & { fontSize: number }) | undefined;
 	const titleStroke = title?.strokeEm
@@ -778,7 +804,46 @@ function captionTextExtras(region: unknown) {
 			? { shadow: shadow ?? { color: "rgba(0, 0, 0, 0.85)", blurEm: 0.2, yEm: 0.05 } }
 			: {}),
 		...(fx || title?.fx ? { fx: fx ?? title?.fx } : {}),
+		// A length of 0 is a length (no motion at that end), so these are tested for being a number,
+		// never for being truthy.
+		...(Number.isFinite(animationMs) ? { animationMs } : {}),
+		...(Number.isFinite(animationOutMs) ? { animationOutMs } : {}),
+		// Only an Invert lockup has one; every other text is sent as it was.
+		...(blend ? { blend } : {}),
 	};
+}
+
+/**
+ * One caption of an eased look comes in once and goes out once, however many pieces the
+ * projection cuts it into.
+ *
+ * `projectRegionsToSource` cuts a region that a trim runs through into one piece per kept
+ * stretch. A line on the screen that goes on across the cut must not fade out at the cut and fade
+ * in again after it, so the entrance stays on the first piece and the exit on the last, and the
+ * ones in between have neither. A piece left with neither is not animated at all.
+ *
+ * Which pieces belong together is known exactly: the first piece of a region keeps its id, and
+ * every other piece has a fresh one from `makeId` (`extraPieces`) and follows its own region's
+ * previous piece. (A clip seam is the same thing one step earlier: `deriveCaptionCues` makes two
+ * cues of a line it cuts there, and `captionCuesToTextRegions` takes the entrance off the second.)
+ * Only a caption of an eased look carries lengths: every other region is returned as it is.
+ */
+function carryEaseAcrossPieces<T extends { id: string }>(
+	pieces: T[],
+	extraPieces: ReadonlySet<string>,
+): T[] {
+	return pieces.map((piece, i) => {
+		const eased = piece as { animationMs?: number; animationOutMs?: number; style?: object };
+		if (!Number.isFinite(eased.animationMs) && !Number.isFinite(eased.animationOutMs)) return piece;
+		const cameFromBefore = extraPieces.has(piece.id);
+		const goesOnAfter = i + 1 < pieces.length && extraPieces.has(pieces[i + 1].id);
+		if (!cameFromBefore && !goesOnAfter) return piece;
+		const animationMs = cameFromBefore ? 0 : (eased.animationMs ?? 0);
+		const animationOutMs = goesOnAfter ? 0 : (eased.animationOutMs ?? 0);
+		if (animationMs > 0 || animationOutMs > 0) return { ...piece, animationMs, animationOutMs };
+		const { animationMs: _in, animationOutMs: _out, ...rest } = eased as typeof eased & T;
+		return { ...rest, style: { ...eased.style, textAnimation: "none" } } as unknown as T;
+	});
 }
 
 const IMAGE_ANIMATIONS: Partial<Record<string, string>> = {
@@ -871,6 +936,7 @@ export function buildNativeClipList(document: AxcutDocument): CompositorClipInpu
 				sourceEndSec,
 				webcamOffsetSec: camera.offsetSec,
 				hasAudio: clip.audioMuted !== true,
+				...clipRotations(asset),
 			},
 		];
 	});
@@ -1195,6 +1261,7 @@ export function buildSceneDescription(
 				webcamOffsetSec: camera.offsetSec,
 				hasAudio: clip.audioMuted !== true,
 				faceTrack: faceTrackOf(asset),
+				...clipRotations(asset),
 				// A held segment has an empty source window and exists only for the frames it
 				// holds; every other clip holds nothing.
 			},
@@ -1272,30 +1339,63 @@ export function buildSceneDescription(
 	const outputDims = pickOutputDims(document, settings.aspectRatio);
 	const captionAspect = outputDims.height > 0 ? outputDims.width / outputDims.height : 16 / 9;
 	const captionSettings = getCaptionSettings(document, captionAspect);
-	const captionRegions = captionCuesToTextRegions(
-		deriveCaptionCues(document, captionSettings, getCaptionTranslations(document)),
-		captionSettings,
-		captionAspect,
-		// Only a picture that fills the frame moves the face under the caption by this much. A take
-		// of the frame's own shape fills it with no format fill turned on.
-		// A caption pinned to the top has no chin to come down under.
+	// Only a picture that fills the frame moves the face under the caption by this much. A take
+	// of the frame's own shape fills it with no format fill turned on.
+	// A caption pinned to the top has no chin to come down under.
+	const captionGuard =
 		captionSettings.avoidFace &&
-			captionSettings.anchorV === "bottom" &&
-			(settings.padding === 0 || isFormatFillActive(document))
-			? captionFaceGuard(document, captionAspect)
-			: null,
+		captionSettings.anchorV === "bottom" &&
+		(settings.padding === 0 || isFormatFillActive(document))
+			? captionFaceGuard(document, captionAspect, captionFloorFor(captionSettings))
+			: null;
+	const captionLayers = deriveCaptionAndGraphicLayers(
+		document,
+		captionSettings,
+		getCaptionTranslations(document),
 	);
+	const captionLook = readProjectLook(document);
+	const captionRegions = [
+		...captionCuesToTextRegions(captionLayers.cues, captionSettings, captionAspect, captionGuard),
+		// The emphasis lockups, drawn above the subtitle's own regions. No look or no piece: none.
+		...(captionLook && captionLayers.pieces.length > 0
+			? emphasisRegions({
+					pieces: captionLayers.pieces,
+					settings: captionSettings,
+					look: captionLook,
+					aspectValue: captionAspect,
+					guard: captionGuard,
+				})
+			: []),
+		// The speech graphics (Pill, Title, Steps...), above the emphasis. They are not behind the
+		// captions switch, and a project with no look draws none of them.
+		...(captionLook && captionLayers.graphics.pieces.length > 0
+			? graphicRegions({
+					pieces: captionLayers.graphics.pieces,
+					look: captionLook,
+					aspectValue: captionAspect,
+					settings: captionSettings,
+				})
+			: []),
+	];
 	const referenceDims = referenceClipDims(document);
 	const sourceAspect =
 		referenceDims.height > 0 ? referenceDims.width / referenceDims.height : 16 / 9;
-	const projectedAnnotations = projectRegionsToSource(
-		[
-			...expandGraphicRegions(document.annotations ?? []),
-			...(captionRegions as unknown as NonNullable<AxcutDocument["annotations"]>),
-		],
-		visibleClips,
-		document.timeline.clips,
-		() => createId("ann"),
+	const extraPieces = new Set<string>();
+	const projectedAnnotations = carryEaseAcrossPieces(
+		projectRegionsToSource(
+			[
+				...expandGraphicRegions(document.annotations ?? []),
+				...(captionRegions as unknown as NonNullable<AxcutDocument["annotations"]>),
+			],
+			visibleClips,
+			document.timeline.clips,
+			() => {
+				const id = createId("ann");
+				extraPieces.add(id);
+				return id;
+			},
+		),
+		extraPieces,
 	);
 	const projectedCameraFullscreenRegions = projectRegionsToSource(
 		((document.legacyEditor as Record<string, unknown> | null)?.cameraFullscreenRegions as
@@ -1436,25 +1536,35 @@ export function buildSceneDescription(
 	 * recorded with the same camera.
 	 */
 	const clipSettingsOf = (clip: AxcutClip) => getClipEditorSettings(document, clip);
-	const webcamSourceSizeOf = (clip: AxcutClip) =>
-		webcamBoxSourceSize(
-			assetById.get(clip.assetId)?.cameraTrack,
-			webcamSourceSize,
-			clipSettingsOf(clip).webcamCropRegion,
-		);
+	// The box the layout is made from (cropped) and the camera's own upright picture (uncropped),
+	// which is what says whether the camera is portrait (`webcamMaskFor`).
+	const cameraSizesOf = (clip: AxcutClip) => {
+		const cameraTrack = assetById.get(clip.assetId)?.cameraTrack;
+		return {
+			box: webcamBoxSourceSize(
+				cameraTrack,
+				webcamSourceSize,
+				clipSettingsOf(clip).webcamCropRegion,
+			),
+			picture: webcamBoxSourceSize(cameraTrack, webcamSourceSize, DEFAULT_CROP_REGION),
+		};
+	};
 	const layoutForClip = (
 		screenSize: { width: number; height: number },
 		hasCamera: boolean,
-		camSize: { width: number; height: number },
+		camera: { box: { width: number; height: number }; picture: { width: number; height: number } },
 		scenePreset?: WebcamLayoutPreset,
 		s: EditorSettingsSnapshot = settings,
 	) => {
+		const camSize = camera.box;
 		const preset = resolveWebcamLayoutPreset(scenePreset ?? s.webcamLayoutPreset, hasCamera);
 		const shaped =
 			s.formatFollowCursor === true ? shapedScreenAspect(s.screenAspect, preset) : null;
 		// Filled when the format follows the cursor, and also for a screen of its own shape that does.
 		const fill = formatFill || (shaped !== null && s.formatFollowCursor === true);
 		const maxContentSize = paddedContentSize(outputDims, s.padding, s.aspectRatio === "auto");
+		// A portrait camera nobody gave a mask keeps its own shape, not the factory's centre square.
+		const mask = webcamMaskFor(s, camera.picture, preset);
 		const layout = computeCompositeLayout({
 			canvasSize: outputDims,
 			maxContentSize,
@@ -1470,8 +1580,8 @@ export function buildSceneDescription(
 			webcamSizePreset: s.webcamSizePreset,
 			webcamAnchor: s.webcamAnchor,
 			webcamAspect: webcamShapeAspect(s.webcamAspect),
-			webcamMaskShape: s.webcamMaskShape,
-			webcamRoundness: s.webcamRoundness,
+			webcamMaskShape: mask.shape,
+			webcamRoundness: mask.roundness,
 			webcamOverlap: s.webcamOverlap,
 			webcamStackSize: s.webcamStackSize,
 			webcamMargin: s.webcamMargin,
@@ -1557,7 +1667,7 @@ export function buildSceneDescription(
 			layoutForClip(
 				screenSourceSizeOf(clip, index),
 				clipHasCamera(clip),
-				webcamSourceSizeOf(clip),
+				cameraSizesOf(clip),
 				undefined,
 				own,
 			),
@@ -1620,7 +1730,7 @@ export function buildSceneDescription(
 			layoutForClip(
 				screenSourceSizeOf(clip, clipIndex ?? 0),
 				hasCamera,
-				webcamSourceSizeOf(clip),
+				cameraSizesOf(clip),
 				preset,
 				s,
 			),
@@ -1700,7 +1810,7 @@ export function buildSceneDescription(
 		? layoutForClip(
 				screenSourceSizeOf(visibleClips[0], 0),
 				clipHasCamera(visibleClips[0]),
-				webcamSourceSizeOf(visibleClips[0]),
+				cameraSizesOf(visibleClips[0]),
 			)
 		: null;
 	const webcamRect = computedLayout?.webcamRect
@@ -1766,13 +1876,19 @@ export function buildSceneDescription(
 		settings.webcamLayoutPreset === "cutout-stack" && settings.webcamBackgroundMode === "none";
 
 	// With looks, the effect only has to start the masks: each scene region says its own.
-	const sceneEffectMode = looksInUse
+	const drawnEffectMode = looksInUse
 		? (visibleClips
 				.map((clip) => effectOf(clipSettingsOf(clip)).mode)
 				.find((mode) => mode !== "none") ?? "none")
 		: cutoutOverScreen
 			? "transparent"
 			: settings.webcamBackgroundMode;
+	// A graphic behind the speaker needs the person mask even when the camera is drawn as filmed:
+	// `"matte"` starts the masks and draws nothing with them.
+	const sceneEffectMode =
+		drawnEffectMode === "none" && (document.annotations ?? []).some((a) => a.behind)
+			? "matte"
+			: drawnEffectMode;
 
 	return {
 		clips,
@@ -1813,6 +1929,13 @@ export function buildSceneDescription(
 			webcamCutoutLine:
 				computedLayout?.cutoutLineY != null ? computedLayout.cutoutLineY / outputDims.height : null,
 			webcamShadow: settings.webcamShadow / 100,
+			// Omitted at none, so a project without a stroke sends the scene it always did.
+			...(settings.webcamBorder > 0
+				? {
+						webcamBorderFrac: settings.webcamBorder / 1000,
+						webcamBorderColor: settings.webcamBorderColor,
+					}
+				: {}),
 			screenRect,
 			screenRadiusFrac: radiusFractionOf(
 				computedLayout?.screenRect,
@@ -1943,14 +2066,17 @@ export function buildSceneDescription(
 				// caption box: bottom-anchored, a caption that wraps grows upward from the inset
 				// instead of past the frame's edge.
 				const verticalAlign =
-					(region as { verticalAlign?: "top" | "bottom" }).verticalAlign ??
+					(region as { verticalAlign?: "top" | "center" | "bottom" }).verticalAlign ??
 					(region.annotationSource === "auto-caption" ? "bottom" : undefined);
+				// Only a caption of a look carries one (`captionCuesToTextRegions`); omitted otherwise.
+				const fontFallback = (region as { fontFallback?: string }).fontFallback;
 				const base = {
 					id: region.id,
 					startSec: region.startMs / 1000,
 					endSec: region.endMs / 1000,
 					clipIndex: region.clipIndex,
 					...(region.underTrim ? { underTrim: true as const } : {}),
+					...(region.behind ? { behind: true as const } : {}),
 					kind: region.type,
 					...(space ? { space } : {}),
 					// Authored as percentages of the box named by `space` — the screen rect unless
@@ -1977,8 +2103,13 @@ export function buildSceneDescription(
 							fontSizeRel: annotationFontSizeFraction(style.fontSize),
 							// The one place every drawn text passes: a family that does not ship
 							// (a project saved with any other name) draws in the default rather
-							// than in whatever the machine falls back to.
-							fontFamily: resolveTextFontFamily(style.fontFamily),
+							// than in whatever the machine falls back to. A caption of a look asks
+							// for the compositor's fallback instead (`fontFallback`), so the font
+							// the look names, a Mac font included, goes through as it is.
+							fontFamily: fontFallback ? style.fontFamily : resolveTextFontFamily(style.fontFamily),
+							// The fallback is what the compositor draws when that font is missing, so it
+							// must itself be a family that ships.
+							...(fontFallback ? { fontFallback: resolveTextFontFamily(fontFallback) } : {}),
 							fontWeight: style.fontWeight,
 							fontStyle: style.fontStyle,
 							textDecoration: style.textDecoration,

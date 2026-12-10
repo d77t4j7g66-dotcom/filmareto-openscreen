@@ -1,5 +1,8 @@
 import path from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { builtInLook } from "../../src/lib/ai-edition/looks/catalog";
+import type { Look } from "../../src/lib/ai-edition/looks/model";
+import { withLook } from "../../src/lib/ai-edition/looks/project";
 import {
 	type AxcutAnnotationRegion,
 	type AxcutDocument,
@@ -218,16 +221,31 @@ describe("the mutating-tool table", () => {
 				"setEffect",
 				"setEffectDefinition",
 				"setEditorSettings",
+				"setCameraRotation",
 				"setSpeed",
 				"setTrim",
 				"setWordText",
 				"setZoom",
 				"setCaptionSettings",
-				"putCaptionTranslation",
-				"removeCaptionTranslation",
 				"setVocabulary",
+				"cutCaptionLine",
+				"joinCaptionLines",
+				"hideCaptionWords",
+				"fixCaptionWords",
+				"matchCaptionScript",
+				"setCaptionScript",
+				"saveCaptionLook",
+				"setCaptionEmphasis",
+				"removeCaptionEmphasis",
+				"suggestCaptionEmphasis",
+				"keepCaptionEmphasis",
+				"setCaptionGraphic",
+				"removeCaptionGraphic",
+				"setCaptionsUp",
+				"applyLookToGraphics",
 			].sort(),
 		);
+		expect(isMutatingTool("listCaptionGraphics")).toBe(false);
 		expect(isMutatingTool("getCurrentDocument")).toBe(false);
 		expect(isMutatingTool("getTranscript")).toBe(false);
 		expect(isMutatingTool("replaceTimeline")).toBe(true);
@@ -772,6 +790,20 @@ describe("executeAgentTool", () => {
 		expect(() => documentSchema.parse(result.document)).not.toThrow();
 	});
 
+	it("addAnnotation with hook adds a hook on the Hooks track, Stop Motion word by word", () => {
+		const result = executeAgentTool(
+			fixtureDocument(),
+			"addAnnotation",
+			JSON.stringify({ startSec: 1, endSec: 3, text: "πάω τώρα", hook: "stop-motion" }),
+		);
+		expect(result.ok).toBe(true);
+		const hooks = result.document?.annotations.filter((a) => a.hook) ?? [];
+		expect(hooks.map((a) => a.textContent)).toEqual(["ΠΑΩ", "ΠΑΩ ΤΩΡΑ"]);
+		expect(new Set(hooks.map((a) => a.hook?.id)).size).toBe(1);
+		expect(hooks.every((a) => a.hook?.family === "stop-motion" && a.clipId)).toBe(true);
+		expect(() => documentSchema.parse(result.document)).not.toThrow();
+	});
+
 	it("addAnnotation centres the text on a dark plate by default, and keeps it in frame", () => {
 		const centred = executeAgentTool(
 			fixtureDocument(),
@@ -1035,6 +1067,61 @@ describe("executeAgentTool", () => {
 		).toBe(false);
 	});
 
+	it("lays a scene region out: its layout, an instant cut, and the screen alone with no camera", () => {
+		const added = executeAgentTool(
+			withCameraTrack(fixtureDocument()),
+			"addCameraFullscreen",
+			JSON.stringify({ startSec: 2, endSec: 4, scene: "cutout-stack", animateIn: false }),
+		);
+		expect(added.ok).toBe(true);
+		const regions = () =>
+			(added.document?.legacyEditor as Record<string, unknown>).cameraFullscreenRegions as Array<
+				Record<string, unknown>
+			>;
+		expect(regions().at(-1)).toMatchObject({ scene: "cutout-stack", animateIn: false });
+		expect(regions().at(-1)).not.toHaveProperty("animateOut");
+		const snapshot = JSON.parse(
+			executeAgentTool(added.document as AxcutDocument, "getCurrentDocument", "").resultJson,
+		);
+		expect(snapshot.cameraFullscreenRegions[0]).toMatchObject({
+			scene: "cutout-stack",
+			animateIn: false,
+		});
+		const relaid = executeAgentTool(
+			added.document as AxcutDocument,
+			"setCameraFullscreen",
+			JSON.stringify({
+				cameraFullscreenId: regions().at(-1)?.id,
+				scene: "camera",
+				animateIn: true,
+			}),
+		);
+		expect(relaid.ok).toBe(true);
+		const after = (
+			(relaid.document?.legacyEditor as Record<string, unknown>).cameraFullscreenRegions as Array<
+				Record<string, unknown>
+			>
+		).at(-1);
+		expect(after).not.toHaveProperty("scene");
+		expect(after).not.toHaveProperty("animateIn");
+		expect(after).toMatchObject({ startMs: 2000, endMs: 4000 });
+		// The screen alone needs no camera; the camera does.
+		expect(
+			executeAgentTool(
+				fixtureDocument(),
+				"addCameraFullscreen",
+				JSON.stringify({ startSec: 2, endSec: 4, scene: "screen" }),
+			).ok,
+		).toBe(true);
+		expect(
+			executeAgentTool(
+				fixtureDocument(),
+				"addCameraFullscreen",
+				JSON.stringify({ startSec: 2, endSec: 4 }),
+			).ok,
+		).toBe(false);
+	});
+
 	it("removeTrim deletes a trim by id (and rejects an unknown one)", () => {
 		const result = executeAgentTool(
 			fixtureDocument(),
@@ -1252,6 +1339,175 @@ describe("executeAgentTool", () => {
 // A projection's omissions are claims. Two of them were being read as facts:
 // an absent `cameraTrack` made a project with a webcam and one without
 // indistinguishable, and a bare `depth` made an ordinal look like a factor.
+describe("setCameraRotation", () => {
+	const turn = (document: AxcutDocument, args: Record<string, unknown>) =>
+		executeAgentTool(document, "setCameraRotation", JSON.stringify(args));
+
+	// A turn is drawn by the macOS decoder only: pinned to macOS here, refused elsewhere below.
+	const platform = Object.getOwnPropertyDescriptor(process, "platform");
+	const pinPlatform = (value: string) =>
+		Object.defineProperty(process, "platform", { value, configurable: true });
+	beforeEach(() => pinPlatform("darwin"));
+	afterEach(() => {
+		if (platform) Object.defineProperty(process, "platform", platform);
+	});
+
+	/** A screen take with its camera file, its size known. */
+	const withSizedCamera = (): AxcutDocument =>
+		documentSchema.parse({
+			...fixtureDocument(),
+			assets: [
+				{
+					...fixtureDocument().assets[0],
+					cameraTrack: {
+						sourcePath: "C:/videos/cam.mp4",
+						startMs: 0,
+						offsetMs: 0,
+						visible: true,
+						width: 1920,
+						height: 1080,
+					},
+				},
+			],
+		});
+
+	it("turns the camera of a screen take, with its stored size, as one edit", () => {
+		const result = turn(withSizedCamera(), { assetId: "asset_1", rotation: 90 });
+		expect(result.ok).toBe(true);
+		expect(result.document?.assets[0].cameraTrack).toMatchObject({
+			rotation: 90,
+			width: 1080,
+			height: 1920,
+		});
+		expect(result.summary).toMatch(/asset_1/);
+		expect(JSON.parse(result.resultJson)).toMatchObject({
+			assetId: "asset_1",
+			picture: "camera",
+			rotation: 90,
+			previous: 0,
+			size: { width: 1080, height: 1920 },
+		});
+	});
+
+	it("turns a take that is its own camera by its own picture, with no picture named", () => {
+		const head = documentSchema.parse({
+			...fixtureDocument(),
+			assets: [
+				{
+					...fixtureDocument().assets[0],
+					originalPath: "C:/videos/recording-7.mov",
+					face: { x: 0.5, y: 0.3 },
+					video: { codec: "hevc", width: 1920, height: 1080, fps: 30 },
+				},
+			],
+		});
+		const result = turn(head, { assetId: "asset_1", rotation: 270 });
+		expect(result.ok).toBe(true);
+		expect(result.document?.assets[0].video).toMatchObject({
+			rotation: 270,
+			width: 1080,
+			height: 1920,
+		});
+		expect(JSON.parse(result.resultJson)).toMatchObject({ picture: "main" });
+	});
+
+	it("takes the picture when it is named, and refuses one the asset does not have", () => {
+		const noCamera = turn(fixtureDocument(), {
+			assetId: "asset_1",
+			picture: "camera",
+			rotation: 90,
+		});
+		expect(noCamera.ok).toBe(false);
+		expect(noCamera.document).toBeUndefined();
+		expect(noCamera.resultJson).toMatch(/camera/i);
+
+		const named = turn(withSizedCamera(), { assetId: "asset_1", picture: "camera", rotation: 180 });
+		expect(named.ok).toBe(true);
+		expect(named.document?.assets[0].cameraTrack?.rotation).toBe(180);
+	});
+
+	it("refuses the main picture of a screen take, saying why, and turns it for a camera-only take", () => {
+		// A screen take's zoom focus, pointer track and blur annotations are in its old orientation.
+		for (const document of [withSizedCamera(), fixtureDocument()]) {
+			const refused = turn(document, { assetId: "asset_1", picture: "main", rotation: 90 });
+			expect(refused.ok).toBe(false);
+			expect(refused.document).toBeUndefined();
+			expect(refused.resultJson).toMatch(/screen/i);
+			expect(refused.resultJson).toMatch(/orientation|authored|pointer/i);
+		}
+		const head = documentSchema.parse({
+			...fixtureDocument(),
+			assets: [
+				{
+					...fixtureDocument().assets[0],
+					originalPath: "C:/videos/recording-7.mov",
+					face: { x: 0.5, y: 0.3 },
+					video: { codec: "hevc", width: 1920, height: 1080, fps: 30 },
+				},
+			],
+		});
+		const named = turn(head, { assetId: "asset_1", picture: "main", rotation: 180 });
+		expect(named.ok).toBe(true);
+		expect(named.document?.assets[0].video?.rotation).toBe(180);
+	});
+
+	it("refuses an unknown asset, an audio asset and a turn that is not a quarter turn", () => {
+		expect(turn(withSizedCamera(), { assetId: "nope", rotation: 90 }).ok).toBe(false);
+		for (const rotation of [45, 360, -90, "90", 1.5]) {
+			expect(turn(withSizedCamera(), { assetId: "asset_1", rotation }).ok).toBe(false);
+		}
+		const audio = documentSchema.parse({
+			...fixtureDocument(),
+			assets: [{ ...fixtureDocument().assets[0], kind: "audio" }],
+		});
+		expect(turn(audio, { assetId: "asset_1", rotation: 90 }).ok).toBe(false);
+	});
+
+	it("says so, and writes nothing, for the turn the picture already has", () => {
+		const turned = turn(withSizedCamera(), { assetId: "asset_1", rotation: 90 })
+			.document as AxcutDocument;
+		const again = turn(turned, { assetId: "asset_1", rotation: 90 });
+		expect(again.ok).toBe(true);
+		expect(again.document).toBeUndefined();
+		expect(JSON.parse(again.resultJson)).toMatchObject({ rotation: 90, changed: false });
+	});
+
+	it("is refused off macOS, where nothing can draw the turn, and writes nothing", () => {
+		for (const system of ["win32", "linux"]) {
+			pinPlatform(system);
+			const refused = turn(withSizedCamera(), { assetId: "asset_1", rotation: 90 });
+			expect(refused.ok).toBe(false);
+			expect(refused.document).toBeUndefined();
+			expect(refused.resultJson).toMatch(/only on macOS/);
+		}
+	});
+
+	it("is refused, naming the setting, while the user has not allowed edits", () => {
+		const refused = executeAgentTool(
+			withSizedCamera(),
+			"setCameraRotation",
+			JSON.stringify({ assetId: "asset_1", rotation: 90 }),
+			{ editsAllowed: false },
+		);
+		expect(refused.ok).toBe(false);
+		expect(refused.document).toBeUndefined();
+	});
+
+	it("shows in getCurrentDocument where an asset's pictures are turned, and only there", () => {
+		const read = (document: AxcutDocument) =>
+			(
+				JSON.parse(executeAgentTool(document, "getCurrentDocument", "").resultJson) as {
+					assets: Array<Record<string, unknown>>;
+				}
+			).assets[0];
+		expect(read(withSizedCamera())).not.toHaveProperty("cameraRotation");
+		const turned = turn(withSizedCamera(), { assetId: "asset_1", rotation: 90 })
+			.document as AxcutDocument;
+		expect(read(turned)).toMatchObject({ cameraRotation: 90 });
+		expect(read(turned)).not.toHaveProperty("mainRotation");
+	});
+});
+
 describe("documentSnapshotForModel", () => {
 	interface Snapshot {
 		autoFocusAll: boolean;
@@ -4274,5 +4530,88 @@ describe("zoom lanes (screen and camera)", () => {
 		expect(snapshot.zoomRanges.map((z: { id: string }) => z.id)).not.toContain(
 			snapshot.cameraZoomRanges[0].id,
 		);
+	});
+});
+
+// Part 4, task 15: a new title, PiP or arrow takes the project's look; no look, today's.
+describe("new graphics take the project's look", () => {
+	const looked = (id = "filmareto"): AxcutDocument =>
+		withLook(fixtureDocument(), builtInLook(id) as Look);
+	const go = (doc: AxcutDocument, name: string, args: Record<string, unknown>) => {
+		const result = executeAgentTool(doc, name, JSON.stringify(args));
+		return { ...result, payload: JSON.parse(result.resultJson) };
+	};
+	const text = (doc: AxcutDocument, extra: Record<string, unknown> = {}) =>
+		go(doc, "addAnnotation", {
+			startSec: 1,
+			endSec: 3,
+			...(extra.type && extra.type !== "text" ? {} : { text: "Hi" }),
+			...extra,
+		}).document?.annotations[0] as AxcutAnnotationRegion;
+
+	it("a title gets the look's font and plate, and room for the plate", () => {
+		const ann = text(looked());
+		expect(ann.style).toMatchObject({
+			fontFamily: "Geologica Black",
+			fontSize: 40,
+			backgroundColor: "transparent",
+		});
+		expect((ann.style.fx as { linePlate: { block: boolean } }).linePlate.block).toBe(true);
+		const plain = text(fixtureDocument());
+		expect(plain.style.fontFamily).toBe("Inter");
+		expect(plain.style.fontSize).toBe(32);
+		expect("fx" in plain.style).toBe(false);
+		expect("fontFallback" in plain).toBe(false);
+	});
+
+	it("an explicit colour or size wins over the look", () => {
+		const ann = text(looked(), { color: "#112233", fontSize: 50 });
+		expect(ann.style).toMatchObject({
+			color: "#112233",
+			fontSize: 50,
+			fontFamily: "Geologica Black",
+		});
+	});
+
+	it("keeps the plate room when the size changes", () => {
+		const first = text(looked());
+		const doc = { ...looked(), annotations: [first] } as AxcutDocument;
+		const bigger = go(doc, "setAnnotation", { annotationId: first.id, fontSize: 80 }).document
+			?.annotations[0] as AxcutAnnotationRegion;
+		const style = bigger.style as { fx?: { linePlate?: { padXEm: number } } };
+		expect(style.fx?.linePlate?.padXEm).toBe(0.5);
+		expect(bigger.size.width).toBeGreaterThan(first.size.width);
+	});
+
+	it("an arrow takes the look's colour, unless one is named", () => {
+		const arrow = text(looked(), { type: "figure" });
+		expect(arrow.figureData?.color).toBe("#FF7A1A");
+		const named = text(looked(), { type: "figure", figureData: { color: "#00ff00" } });
+		expect(named.figureData?.color).toBe("#00ff00");
+		expect(text(fixtureDocument(), { type: "figure" }).figureData?.color).toBe("#34B27B");
+	});
+
+	it("setAnnotation type figure takes the look (the agent offers no pip)", () => {
+		const base = looked();
+		const first = text(base);
+		const doc = { ...base, annotations: [first] } as AxcutDocument;
+		const fig = go(doc, "setAnnotation", { annotationId: first.id, type: "figure" }).document
+			?.annotations[0];
+		expect(fig?.figureData?.color).toBe("#FF7A1A");
+	});
+
+	it("setAnnotation type blur on a looked project is what it is on an unlooked one", () => {
+		const base = looked();
+		const first = text(base);
+		const doc = { ...base, annotations: [first] } as AxcutDocument;
+		const plainDoc = {
+			...fixtureDocument(),
+			annotations: [text(fixtureDocument())],
+		} as AxcutDocument;
+		const blur = (d: AxcutDocument) =>
+			go(d, "setAnnotation", { annotationId: d.annotations[0].id, type: "blur" }).document
+				?.annotations[0];
+		expect(blur(doc)?.type).toBe("blur");
+		expect(blur(doc)?.blurData).toEqual(blur(plainDoc)?.blurData);
 	});
 });

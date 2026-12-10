@@ -115,6 +115,25 @@ describe("applySettingsPatch", () => {
 		expect(holdsItsWords(next.annotations[0], aspectOf(next))).toBe(true);
 	});
 
+	it("keeps a plated title's room through the refit", () => {
+		const plate = { color: "#f60", radiusEm: 0.3, padXEm: 0.5, padYEm: 0.25, block: true };
+		const plated = { ...title, style: { ...title.style, fx: { linePlate: plate } } };
+		const before = project([]);
+		const aspect = aspectOf(before);
+		const doc = { ...before, annotations: [{ ...plated, ...fitTextBox(plated, aspect, measure) }] };
+		const next = applySettingsPatch(doc, { padding: 100 }, measure);
+		const bare = applySettingsPatch(
+			{ ...before, annotations: [{ ...title, ...fitTextBox(title, aspect, measure) }] },
+			{ padding: 100 },
+			measure,
+		);
+		const after = aspectOf(next);
+		const boxPx = (a: Annotation) => (a.size.width / 100) * ANNOTATION_REFERENCE_HEIGHT * after;
+		const words = measure(title.content ?? "", title.style).width;
+		expect(boxPx(next.annotations[0])).toBeGreaterThanOrEqual(words + 2 * (0.5 - 0.2) * 48);
+		expect(boxPx(next.annotations[0])).toBeGreaterThan(boxPx(bare.annotations[0]));
+	});
+
 	it("leaves the annotations alone when the frame keeps its shape", () => {
 		const doc = project([title]);
 		const next = applySettingsPatch(

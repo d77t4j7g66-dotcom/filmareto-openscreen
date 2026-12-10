@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { nativeMicrophoneGain } from "@/lib/audioMix";
+import { type QuarterTurns, sessionWithCameraRotation } from "@/lib/camRotation";
 import type { NativeMacRecordingRequest } from "@/lib/nativeMacRecording";
+import type { RecordingSession } from "@/lib/recordingSession";
 import { createRecorderHandle, type RecorderHandle } from "./recorderHandle";
 import {
+	fitPortraitCamera,
 	WEBCAM_TARGET_FRAME_RATE,
 	webcamBitrateForStream,
 	webcamPresetFor,
@@ -67,9 +70,27 @@ export function nativeCameraTakeRequest(options: {
 	};
 }
 
+/** `rotation`: the turn the camera had when the take began, stamped on it when it is handed over. */
 type CameraTake =
-	| { kind: "browser"; handle: RecorderHandle; stream: MediaStream; id: number; startedAt: number }
-	| { kind: "native"; id: number; startedAt: number };
+	| {
+			kind: "browser";
+			handle: RecorderHandle;
+			stream: MediaStream;
+			id: number;
+			startedAt: number;
+			rotation: QuarterTurns;
+	  }
+	| { kind: "native"; id: number; startedAt: number; rotation: QuarterTurns };
+
+/**
+ * Hands the saved take to the editor, with the turn the camera had. The take is the camera, so it
+ * is the take's own file that is turned, not a camera file beside a screen.
+ */
+function handOver(session: RecordingSession, rotation: QuarterTurns) {
+	return window.electronAPI.setCurrentRecordingSession(
+		sessionWithCameraRotation(session, "main", rotation),
+	);
+}
 
 /**
  * A take of the camera and the microphone with no screen in it, for talking to the lens. The camera
@@ -84,6 +105,12 @@ export function useCameraOnlyTake(options: {
 	webcamDeviceId?: string;
 	webcamDeviceName?: string;
 	webcamQuality: Parameters<typeof webcamVideoConstraints>[1];
+	/**
+	 * The turn that makes the camera's picture upright (the camera is on its side): carried on the
+	 * take, which is a camera-only one, so it is the take's OWN picture that is turned. The file
+	 * stays as the camera delivers it. 0, or absent, stamps nothing.
+	 */
+	webcamRotation?: QuarterTurns;
 	microphoneEnabled: boolean;
 	microphoneDeviceId?: string;
 	microphoneDeviceName?: string;
@@ -94,6 +121,7 @@ export function useCameraOnlyTake(options: {
 		webcamDeviceId,
 		webcamDeviceName,
 		webcamQuality,
+		webcamRotation = 0,
 		microphoneEnabled,
 		microphoneDeviceId,
 		microphoneDeviceName,
@@ -154,7 +182,12 @@ export function useCameraOnlyTake(options: {
 				const result = await starting;
 				if (result.success && result.recordingId) {
 					await window.electronAPI.setRecordingState(true, result.recordingId, "system");
-					take.current = { kind: "native", id: result.recordingId, startedAt: performance.now() };
+					take.current = {
+						kind: "native",
+						id: result.recordingId,
+						startedAt: performance.now(),
+						rotation: webcamRotation,
+					};
 					setActive(true);
 					return;
 				}
@@ -164,6 +197,9 @@ export function useCameraOnlyTake(options: {
 				countedDown = true;
 			}
 			stream = await navigator.mediaDevices.getUserMedia({
+				// The format the camera delivers, whatever the turn: a camera on its side still sends
+				// landscape frames, and the turn is applied on top. The user's turn never asks for
+				// `portrait`; only a camera that delivers portrait frames is asked again, below.
 				video: webcamVideoConstraints(webcamDeviceId, webcamQuality),
 				// As in a screen take: the voice as it is, cleaned up in the edit if at all.
 				audio: microphoneEnabled
@@ -175,6 +211,9 @@ export function useCameraOnlyTake(options: {
 						}
 					: false,
 			});
+			// A camera that only delivers portrait frames (a DJI Pocket 4P) gets the preset's upright
+			// size before anything is recorded; a landscape one is left as it opened.
+			await fitPortraitCamera(stream, webcamQuality);
 			const id = Date.now();
 			if (!countedDown) {
 				await window.electronAPI.showCountdownOverlay(COUNTDOWN_SEC, id);
@@ -189,7 +228,14 @@ export function useCameraOnlyTake(options: {
 				{ mimeType: cameraMimeType(), videoBitsPerSecond: webcamBitrateForStream(stream) },
 				`recording-${id}.webm`,
 			);
-			take.current = { kind: "browser", handle, stream, id, startedAt: performance.now() };
+			take.current = {
+				kind: "browser",
+				handle,
+				stream,
+				id,
+				startedAt: performance.now(),
+				rotation: webcamRotation,
+			};
 			// "system": no pointer to record and draw over a face.
 			await window.electronAPI.setRecordingState(true, id, "system");
 			setActive(true);
@@ -203,6 +249,7 @@ export function useCameraOnlyTake(options: {
 		webcamDeviceId,
 		webcamDeviceName,
 		webcamQuality,
+		webcamRotation,
 		microphoneEnabled,
 		microphoneDeviceId,
 		microphoneDeviceName,
@@ -219,7 +266,7 @@ export function useCameraOnlyTake(options: {
 				const result = await window.electronAPI.stopNativeMacRecording(false);
 				if (!result.success) throw new Error(result.error ?? "The take could not be saved");
 				if (result.warning) console.warn("[camera-take]", result.warning);
-				if (result.session) await window.electronAPI.setCurrentRecordingSession(result.session);
+				if (result.session) await handOver(result.session, current.rotation);
 				else if (result.path) await window.electronAPI.setCurrentVideoPath(result.path);
 				setActive(false);
 				await window.electronAPI.switchToEditor();
@@ -247,7 +294,7 @@ export function useCameraOnlyTake(options: {
 				durationMs,
 			});
 			if (!result.success) throw new Error(result.message ?? "The take could not be saved");
-			if (result.session) await window.electronAPI.setCurrentRecordingSession(result.session);
+			if (result.session) await handOver(result.session, current.rotation);
 			else if (result.path) await window.electronAPI.setCurrentVideoPath(result.path);
 			setActive(false);
 			await window.electronAPI.switchToEditor();

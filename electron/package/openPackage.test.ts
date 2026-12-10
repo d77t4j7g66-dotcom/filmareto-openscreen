@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { builtInLook } from "../../src/lib/ai-edition/looks/catalog";
 import {
 	type AxcutDocument,
 	createEmptyDocument,
@@ -166,6 +167,48 @@ async function craft(
 	return folder;
 }
 
+const emphasisTranscript = {
+	assetId: "a1",
+	language: "en",
+	segments: [
+		{
+			id: "s1",
+			kind: "speech",
+			startSec: 0,
+			endSec: 1.2,
+			text: "We got 10 clients today",
+			wordIds: ["w1", "w2", "w3", "w4", "w5"],
+		},
+	],
+	words: ["We", "got", "10", "clients", "today"].map((text, i) => ({
+		id: `w${i + 1}`,
+		segmentId: "s1",
+		startSec: i * 0.25,
+		endSec: (i + 1) * 0.25,
+		text,
+	})),
+	emphasis: [
+		{ id: "e1", fromWordId: "w3", toWordId: "w4", kind: "counter", suggested: false },
+		{ id: "e2", fromWordId: "w5", toWordId: "w5", kind: "serif-word", suggested: true },
+	],
+};
+
+const PIXEL =
+	"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+const graphicsTranscript = {
+	...emphasisTranscript,
+	graphics: [
+		{ id: "g1", fromWordId: "w1", toWordId: "w2", kind: "pill", fields: { text: "Hi" } },
+		{
+			id: "g2",
+			fromWordId: "w3",
+			toWordId: "w4",
+			kind: "title",
+			fields: { text: "Big", image: PIXEL },
+		},
+	],
+};
+
 describe("openEditorPackage", () => {
 	it("opens a zip with the sources gone, every path absolute and present", async () => {
 		const { zipPath } = await pack();
@@ -183,6 +226,45 @@ describe("openEditorPackage", () => {
 			await fs.stat(p);
 		}
 		expect(await receiveEntries()).toEqual([ZIP_NAME]);
+	});
+
+	it("opens a package built from a project with a look with the look unchanged", async () => {
+		const look = builtInLook("filmareto");
+		if (!look) throw new Error("the Filmareto look is missing from the catalog");
+		const base = doc();
+		const { zipPath } = await pack(doc({ project: { ...base.project, look } }));
+		await fs.rm(src, { recursive: true });
+		const res = await open(zipPath);
+		if (!res.ok) throw new Error(`expected ok, got ${JSON.stringify(res)}`);
+		expect(res.doc.project.look).toEqual(look);
+	});
+
+	it("opens a package with emphasis entries on a transcript, and the look, unchanged", async () => {
+		const look = builtInLook("filmareto");
+		if (!look) throw new Error("the Filmareto look is missing from the catalog");
+		const base = doc();
+		const { zipPath } = await pack(
+			doc({ project: { ...base.project, look }, transcripts: [emphasisTranscript] }),
+		);
+		await fs.rm(src, { recursive: true });
+		const res = await open(zipPath);
+		if (!res.ok) throw new Error(`expected ok, got ${JSON.stringify(res)}`);
+		expect(res.doc.transcripts[0].emphasis).toEqual(emphasisTranscript.emphasis);
+		expect(res.doc.project.look).toEqual(look);
+	});
+
+	it("opens a package with speech graphics on a transcript, and the look, unchanged", async () => {
+		const look = builtInLook("filmareto");
+		if (!look) throw new Error("the Filmareto look is missing from the catalog");
+		const base = doc();
+		const { zipPath } = await pack(
+			doc({ project: { ...base.project, look }, transcripts: [graphicsTranscript] }),
+		);
+		await fs.rm(src, { recursive: true });
+		const res = await open(zipPath);
+		if (!res.ok) throw new Error(`expected ok, got ${JSON.stringify(res)}`);
+		expect(res.doc.transcripts[0].graphics).toEqual(graphicsTranscript.graphics);
+		expect(res.doc.project.look).toEqual(look);
 	});
 
 	it("opens the unzipped folder the same way", async () => {

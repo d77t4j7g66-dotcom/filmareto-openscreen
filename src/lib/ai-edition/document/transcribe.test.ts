@@ -210,6 +210,40 @@ describe("transcribeAsset native extraction", () => {
 			expect.objectContaining({ prompt: "OpenScreen, Kubernetes" }),
 		);
 	});
+
+	it("adds the key words of the caption box and the English words of the script", async () => {
+		const doc = makeDoc();
+		doc.project.vocabulary = "OpenScreen";
+		doc.project.captionScript =
+			"Filmareto, Effect Controls\nΚάνε κλικ στο Effect Controls και μετά πάτα save.";
+		transcribeMock.mockResolvedValueOnce({
+			segments: [],
+			granularity: "word",
+			detectedLanguage: "el",
+		});
+		await transcribeAsset(doc, "asset_1");
+		expect(transcribeMock).toHaveBeenCalledWith(
+			"/tmp/demo.mp4",
+			expect.objectContaining({
+				prompt: "OpenScreen, Filmareto, Effect Controls, Effect, Controls, save",
+			}),
+		);
+		// The box does not overwrite the project's own list.
+		expect(doc.project.vocabulary).toBe("OpenScreen");
+	});
+
+	it("passes no prompt when there are no names, key words or English words", async () => {
+		transcribeMock.mockResolvedValueOnce({
+			segments: [],
+			granularity: "word",
+			detectedLanguage: "en",
+		});
+		await transcribeAsset(makeDoc(), "asset_1");
+		expect(transcribeMock).toHaveBeenCalledWith(
+			"/tmp/demo.mp4",
+			expect.objectContaining({ prompt: undefined }),
+		);
+	});
 });
 
 describe("transcribeAsset timing", () => {

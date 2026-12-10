@@ -49,8 +49,10 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
+import { transcriptionPrompt } from "../../src/lib/ai-edition/captions/scriptMatch";
 import {
 	applyTranscriptionResult,
+	VOCABULARY_MAX_CHARS,
 	withTranscript,
 } from "../../src/lib/ai-edition/document/transcript";
 import { type AxcutDocument, documentSchema } from "../../src/lib/ai-edition/schema";
@@ -83,6 +85,7 @@ import {
 	type ProjectSummary,
 	type ProjectVersion,
 } from "../ai-edition/document-service";
+import type { LooksRuntime } from "../ai-edition/look-tools";
 import type { SttTranscribeRequest, SttTranscribeResponse } from "../stt/transcriptionContract";
 import { EFFECTS_CONTRACT, EFFECTS_CONTRACT_URI, EFFECTS_NOTE } from "./effects-contract";
 import type { MediaTools } from "./media-tools";
@@ -174,6 +177,8 @@ export interface McpToolDeps extends ImportMediaDeps {
 	cameraSegmentation?: () => SegmentationSupport;
 	/** The compositor's check of an agent-written effect's WGSL; absent where nothing can ask. */
 	checkShaderEffect?: ShaderEffectChecker;
+	/** The owner's own looks (the app's store), for the caption tools; absent where nothing keeps them. */
+	looks?: LooksRuntime;
 	/** The main process's on-device Whisper (`SttManager.transcribe`). Absent: no transcribe tool. */
 	transcribe?(request: SttTranscribeRequest): Promise<SttTranscribeResponse>;
 	version: string;
@@ -198,7 +203,7 @@ const transcribeArgs = z.object({
 });
 
 const TRANSCRIBE_DESCRIPTION =
-	"Transcribe one asset's speech with OpenScreen's on-device Whisper, as the editor does when it opens a project, and store the transcript in the project: getTranscript, getTranscriptWords, setWordText, removeWords and the captions all read it. A take from stopRecording has none until this runs. Without `language`, an asset that already has a transcript keeps it, and a transcription the editor is already running is waited for rather than run twice; with `language`, the asset is transcribed again in it (a run of the editor already in that language is waited for instead), and the word corrections that still match are carried over. The project's vocabulary (setVocabulary) primes Whisper. It runs on this computer and can take minutes on a long recording, more the first time, when the speech model downloads. Media with no audio fails with failure.kind `no-audio`, which the asset then remembers (assets[].transcriptionFailure in getCurrentDocument). The result gives the language and the word count; it needs no checkpoint, and restoreCheckpoint keeps a transcript made after its checkpoint.";
+	"Transcribe one asset's speech with OpenScreen's on-device Whisper, as the editor does when it opens a project, and store the transcript in the project: getTranscript, getTranscriptWords, setWordText, removeWords and the captions all read it. A take from stopRecording has none until this runs. Without `language`, an asset that already has a transcript keeps it, and a transcription the editor is already running is waited for rather than run twice; with `language`, the asset is transcribed again in it (a run of the editor already in that language is waited for instead), and the word corrections that still match are carried over. The project's vocabulary (setVocabulary) primes Whisper. It runs on this computer and can take minutes on a long recording, more the first time, when the speech model downloads. Media with no audio fails with failure.kind `no-audio`, which the asset then remembers (assets[].transcriptionFailure in getCurrentDocument). The result gives the language and the word count, and when a transcription again could not keep some of the user's work on the words, correctionsLost (text corrections) and captionEditsLost (caption line cuts, hidden words, script fixes); it needs no checkpoint, and restoreCheckpoint keeps a transcript made after its checkpoint.";
 
 const TRANSCRIBE_NOTE =
 	"Speech: transcribe makes an asset's transcript with OpenScreen's on-device Whisper. Everything that reads speech needs it (getTranscript, getTranscriptWords, removeWords, the captions); a fresh take has none until you call it.";
@@ -580,6 +585,7 @@ export function createToolRunner(deps: McpToolDeps): McpToolRunner {
 			availableByAssetId,
 			cameraSegmentation: deps.cameraSegmentation,
 			checkShaderEffect: deps.checkShaderEffect,
+			looks: deps.looks,
 		});
 	}
 
@@ -689,7 +695,7 @@ export function createToolRunner(deps: McpToolDeps): McpToolRunner {
 		const whisper = deps.transcribe;
 		if (!whisper) return textResult("Transcription is not available here.", true);
 		const started = whisperQueue.then(async () => {
-			// Read again once it is this call's turn: a vocabulary set while it waited counts.
+			// Read again once it is this call's turn: a vocabulary or a script set while it waited counts.
 			const current = await deps.projects
 				.getProjectForUpdate(targetId)
 				.then((read) => read.document)
@@ -703,7 +709,9 @@ export function createToolRunner(deps: McpToolDeps): McpToolRunner {
 			return whisper({
 				sourcePath: media.originalPath,
 				language: language === "auto" ? undefined : language,
-				prompt: current.project.vocabulary,
+				// What the editor sends (`transcribeAsset`): the vocabulary, the key words of the caption
+				// script and the English words of its script, not the vocabulary alone.
+				prompt: transcriptionPrompt(current, VOCABULARY_MAX_CHARS),
 			});
 		});
 		whisperQueue = started.catch(() => undefined);
@@ -752,6 +760,12 @@ export function createToolRunner(deps: McpToolDeps): McpToolRunner {
 				resultJson: JSON.stringify({
 					...transcriptSummary(transcript),
 					...(landed.dropped > 0 ? { correctionsLost: landed.dropped } : {}),
+					// The caption flags and script fixes that found no word to land on: a line cut, a hidden word.
+					...(landed.flagsDropped > 0 ? { captionEditsLost: landed.flagsDropped } : {}),
+					// The emphasis entries, a range of words a caption graphic sits on, with an end that found no word.
+					...(landed.emphasisDropped > 0 ? { emphasisLost: landed.emphasisDropped } : {}),
+					// The speech graphics, and Steps rows, that found no word.
+					...(landed.graphicsDropped > 0 ? { graphicsLost: landed.graphicsDropped } : {}),
 				}),
 			};
 		});

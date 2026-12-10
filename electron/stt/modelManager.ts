@@ -16,7 +16,9 @@ import { renameWithRetry } from "../atomic-rename";
  * and returns 401 on every file including README.md — confirmed by curl).
  * whisper.cpp bakes precision into the file, so
  * there is no runtime `--int8` flag; OpenScreen ships the q8_0 quantized
- * `small` multilingual model by default.
+ * `small` multilingual model by default, and offers the q5_0 quantized
+ * `medium` one (`WhisperSize`) for languages the small one hears poorly, Greek
+ * first. Only the size in use is ever downloaded.
  *
  * The file is verified by SHA-256 and written atomically (via .partial rename)
  * to prevent partial downloads from being treated as complete.
@@ -29,6 +31,9 @@ import { renameWithRetry } from "../atomic-rename";
  */
 
 export type SttModelId = "whisper" | "silero-vad";
+
+/** Which whisper file to listen with: `small` by default, `medium` is the larger one. */
+export type WhisperSize = "small" | "medium";
 
 export interface SttModelFile {
 	/** Relative path within the model directory (e.g. "ggml-small-q8_0.bin"). */
@@ -46,7 +51,7 @@ export interface SttModelDescriptor {
 	cacheDir: string;
 	/** HuggingFace repo identifier (e.g. "ggerganov/whisper.cpp"). */
 	repoId: string;
-	/** List of model files to download (currently a single GGML file). */
+	/** The model files to download. Whisper's lists only its default size, see `WHISPER_FILES`. */
 	files: SttModelFile[];
 }
 
@@ -58,30 +63,46 @@ const MODEL_BASE = "https://huggingface.co";
 // long-standing public model-file repo that never moved when the engine's
 // GitHub org was renamed.
 const MODEL_REPO = "ggerganov/whisper.cpp";
-const MODEL_FILE = "ggml-small-q8_0.bin";
 // Pinned to a commit rather than `main` so `expectedSha256` is an invariant and
 // not a bet: `main` is a mutable branch pointer, and a re-upload under it would
 // now invalidate every cache in the field at once instead of merely breaking new
 // installs. This revision was checked against HuggingFace's paths-info API — its
-// LFS oid for MODEL_FILE is exactly the digest below.
+// LFS oid for each of the whisper files below is exactly the digest listed there.
 const MODEL_REVISION = "5359861c739e955e79d9a303bcbc70fb988958b1";
 
 const VAD_REPO = "ggml-org/whisper-vad";
 const VAD_FILE = "ggml-silero-v6.2.0.bin";
 const VAD_REVISION = "9ffd54a1e1ee413ddf265af9913beaf518d1639b";
 
+/**
+ * The whisper file of each size. One is downloaded, never both: `ensureModels` takes the size it is
+ * asked for, and the other file is not touched, fetched or checked.
+ *
+ * `medium` is the file the DaVinci Resolve plugin listens with, and the reason the app offers it:
+ * it hears Greek much better, at 540 MB instead of 264 and a slower run. Its digest and size are
+ * the LFS oid and size paths-info reports for it at MODEL_REVISION, the same commit as `small`.
+ */
+export const WHISPER_FILES: Record<WhisperSize, SttModelFile> = {
+	small: {
+		name: "ggml-small-q8_0.bin",
+		url: `${MODEL_BASE}/${MODEL_REPO}/resolve/${MODEL_REVISION}/ggml-small-q8_0.bin`,
+		expectedSha256: "49C8FB02B65E6049D5FA6C04F81F53B867B5EC9540406812C643F177317F779F",
+		approximateBytes: 264_000_000,
+	},
+	medium: {
+		name: "ggml-medium-q5_0.bin",
+		url: `${MODEL_BASE}/${MODEL_REPO}/resolve/${MODEL_REVISION}/ggml-medium-q5_0.bin`,
+		expectedSha256: "19fea4b380c3a618ec4723c3eef2eb785ffba0d0538cf43f8f235e7b3b34220f",
+		approximateBytes: 539_212_467,
+	},
+};
+
 export const STT_MODELS: Record<SttModelId, SttModelDescriptor> = {
 	whisper: {
 		cacheDir: "whisper-ggml",
 		repoId: MODEL_REPO,
-		files: [
-			{
-				name: MODEL_FILE,
-				url: `${MODEL_BASE}/${MODEL_REPO}/resolve/${MODEL_REVISION}/${MODEL_FILE}`,
-				expectedSha256: "49C8FB02B65E6049D5FA6C04F81F53B867B5EC9540406812C643F177317F779F",
-				approximateBytes: 264_000_000,
-			},
-		],
+		// The default size only: the other sizes are looked up by `WHISPER_FILES[size]`.
+		files: [WHISPER_FILES.small],
 	},
 	"silero-vad": {
 		cacheDir: "whisper-ggml",
@@ -157,6 +178,13 @@ export async function cachedAligner(baseDir: string, language: string): Promise<
 export const ALIGNER_STALL_MS = 30_000;
 
 /**
+ * Abort a model download that receives no bytes for this long. The optional 540 MB one above all:
+ * a connection that stops sending leaves the transcription waiting on it with nothing else to end
+ * it, short of Cancel.
+ */
+export const MODEL_STALL_MS = 30_000;
+
+/**
  * Make sure the aligner for `language` is on disk, downloading and verifying it
  * like the whisper model. Null when the language has none; throws when the
  * download fails, stalls for `stallMs` or is aborted through `signal`, which the
@@ -180,21 +208,27 @@ export async function ensureAligner(opts: {
 	return filePath;
 }
 
-export function modelPaths(baseDir: string): Record<SttModelId, string> {
+/** Where the model files of `size` live (`small` unless told otherwise). */
+export function modelPaths(
+	baseDir: string,
+	size: WhisperSize = "small",
+): Record<SttModelId, string> {
 	return {
-		whisper: path.join(baseDir, STT_MODELS.whisper.cacheDir, MODEL_FILE),
+		whisper: path.join(baseDir, STT_MODELS.whisper.cacheDir, WHISPER_FILES[size].name),
 		"silero-vad": path.join(baseDir, STT_MODELS["silero-vad"].cacheDir, VAD_FILE),
 	};
 }
 
 /**
- * True when the GGML model files exist and are non-empty.
+ * True when the GGML model files exist and are non-empty: the whisper file of `size`, and the VAD
+ * file, unless `only` narrows it.
  */
 export async function areModelsPresent(
 	baseDir: string,
 	only: SttModelId[] = ["whisper", "silero-vad"],
+	size: WhisperSize = "small",
 ): Promise<boolean> {
-	const paths = modelPaths(baseDir);
+	const paths = modelPaths(baseDir, size);
 	try {
 		const results = await Promise.all(
 			only.map(async (id) => {
@@ -388,6 +422,12 @@ export interface EnsureModelsOptions {
 	baseDir: string;
 	/** Models to ensure; defaults to all (`whisper`, `silero-vad`). */
 	only?: SttModelId[];
+	/** Which whisper file; `small` unless told otherwise. The other one is not downloaded. */
+	size?: WhisperSize;
+	/** Aborts the download and the waits between attempts; the partial file is removed. */
+	signal?: AbortSignal;
+	/** Abort a file that receives no byte for this long; `MODEL_STALL_MS` unless told otherwise. */
+	stallMs?: number;
 	onProgress?: (event: {
 		id: SttModelId;
 		file: string;
@@ -397,18 +437,22 @@ export interface EnsureModelsOptions {
 	fetcher?: typeof fetch;
 }
 
-/** Ensure the GGML model files are present locally; downloads with progress + retry. */
+/**
+ * Ensure the GGML model files are present locally; downloads with progress + retry. Of the whisper
+ * files, only the one of `opts.size` (and the VAD file): a user on `small` never pays for `medium`.
+ */
 export async function ensureModels(opts: EnsureModelsOptions): Promise<void> {
+	const size = opts.size ?? "small";
+	const paths = modelPaths(opts.baseDir, size);
 	const targets = (opts.only ?? (["whisper", "silero-vad"] as SttModelId[])).map((id) => ({
 		id,
-		descriptor: STT_MODELS[id],
-		filePath: modelPaths(opts.baseDir)[id],
+		file: id === "whisper" ? WHISPER_FILES[size] : STT_MODELS[id].files[0],
+		filePath: paths[id],
 	}));
 
-	for (const { id, descriptor, filePath } of targets) {
+	for (const { id, file, filePath } of targets) {
 		await mkdir(path.dirname(filePath), { recursive: true });
 
-		const file = descriptor.files[0];
 		await ensureFile(filePath, file.url, file.expectedSha256, {
 			onProgress: (bytes) =>
 				opts.onProgress?.({
@@ -418,6 +462,8 @@ export async function ensureModels(opts: EnsureModelsOptions): Promise<void> {
 					totalBytes: file.approximateBytes,
 				}),
 			fetcher: opts.fetcher,
+			signal: opts.signal,
+			stallMs: opts.stallMs ?? MODEL_STALL_MS,
 		});
 	}
 }

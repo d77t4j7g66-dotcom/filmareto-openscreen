@@ -1,0 +1,388 @@
+/* The caption line list. One neutral ramp from the app's tokens; the doubt underline is amber
+   (--warn), because red is for REC, cut and skip. */
+
+/* Takes the height its owner gives it: a `max-height` on the wrapper is inherited, the header stays
+   put and only the list scrolls. */
+.root {
+	display: flex;
+	flex-direction: column;
+	min-height: 0;
+	max-height: inherit;
+}
+
+.head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--sp-2);
+	flex: none;
+	margin: 4px var(--sp-4) var(--sp-2);
+}
+
+.title {
+	font: 600 13px/1.3 var(--font-body);
+	color: var(--fg-2);
+}
+
+.note {
+	font: 400 12px/1.3 var(--font-body);
+	color: var(--muted);
+}
+
+.empty {
+	margin: 0 var(--sp-4) var(--sp-3);
+	font: 400 12px/1.5 var(--font-body);
+	color: var(--muted);
+}
+
+.nextDoubt {
+	display: inline-flex;
+	align-items: center;
+	gap: var(--sp-1);
+	height: 24px;
+	padding: 0 var(--sp-1) 0 var(--sp-2);
+	border: 0;
+	border-radius: var(--r-xs);
+	background: transparent;
+	font: 500 12px/1 var(--font-body);
+	color: var(--fg-2);
+	cursor: pointer;
+	transition: background var(--motion-fast) var(--ease);
+}
+.nextDoubt:hover {
+	background: var(--surface-3);
+	color: var(--fg);
+}
+.nextDoubt:focus-visible,
+.time:focus-visible,
+.word:focus-visible,
+.gap:focus-visible,
+.menuItem:focus-visible {
+	outline: 2px solid var(--accent-ring);
+	outline-offset: 1px;
+}
+
+.list {
+	flex: 1 1 auto;
+	min-height: 0;
+	margin: 0;
+	padding: 0;
+	list-style: none;
+	overflow-y: auto;
+	overflow-x: hidden;
+	scrollbar-width: thin;
+	scrollbar-color: var(--border) transparent;
+}
+
+.row {
+	display: grid;
+	grid-template-columns: 48px minmax(0, 1fr);
+	column-gap: var(--sp-2);
+	align-items: start;
+	padding: var(--sp-1) var(--sp-4);
+}
+/* The line that is on screen: a quiet step up from the panel, not a colour. */
+.row[aria-current="true"] {
+	background: var(--surface-2);
+}
+
+.content {
+	min-width: 0;
+}
+.content > .note {
+	display: block;
+	margin-bottom: var(--sp-1);
+}
+
+.time {
+	justify-self: start;
+	/* About the height of a line of words (20.8 px), so the time sits on the line's baseline. */
+	height: var(--sp-5);
+	padding: 0 var(--sp-1);
+	margin-left: calc(-1 * var(--sp-1));
+	border: 0;
+	border-radius: var(--r-xs);
+	background: transparent;
+	font: 400 12px/var(--sp-5) var(--font-mono);
+	font-variant-numeric: tabular-nums;
+	color: var(--meta);
+	cursor: pointer;
+}
+.time:hover {
+	background: var(--surface-3);
+	color: var(--fg);
+}
+.row[aria-current="true"] .time {
+	color: var(--fg);
+}
+
+.words {
+	position: relative;
+	font: 400 13px/1.6 var(--font-body);
+	color: var(--fg);
+	/* A word is a button: let a drag across several select them, not the page's text. */
+	user-select: none;
+}
+
+.word,
+.plain {
+	display: inline;
+	/* The one off-grid value: 2 px of padding either side of a word, which is all the room a gap
+	   button has to lie over. */
+	padding: 0 2px;
+	margin: 0;
+	border: 0;
+	border-radius: var(--r-xs);
+	background: transparent;
+	font: inherit;
+	color: inherit;
+	text-align: left;
+}
+.word {
+	cursor: text;
+	transition: background var(--motion-fast) var(--ease);
+}
+.word:hover {
+	background: var(--surface-3);
+}
+.word[data-selected="true"] {
+	background: var(--accent-soft);
+}
+
+/* A word to look at first: a 2 px amber line, never red. */
+.word[data-doubt="true"] {
+	text-decoration: underline;
+	text-decoration-color: var(--warn);
+	text-decoration-thickness: 2px;
+	text-underline-offset: 3px;
+}
+
+/* A word he left out of the captions: still in the line, so he can bring it back. */
+.word[data-hidden="true"],
+.plain[data-hidden="true"] {
+	color: var(--muted-soft);
+	text-decoration: line-through;
+	text-decoration-thickness: 1px;
+	opacity: 0.8;
+	cursor: pointer;
+}
+
+.editor {
+	/* Its width is set to the word's own (see WordEditor), padding included. */
+	box-sizing: border-box;
+	min-width: var(--sp-6);
+	max-width: 100%;
+	padding: 0 2px;
+	margin: 0;
+	border: 0;
+	border-radius: var(--r-xs);
+	outline: 2px solid var(--accent);
+	outline-offset: 0;
+	background: var(--surface-hi);
+	font: inherit;
+	color: var(--fg);
+	user-select: text;
+}
+
+/* The gap between two words: 4 px of line, in a hit area wide enough to hit, and there only while
+   the pointer or the keyboard is near. Faded in with opacity, not display, so it stays focusable. */
+.gap {
+	position: relative;
+	display: inline-block;
+	width: var(--sp-2);
+	height: var(--sp-5);
+	/* Laid out 4 px wide: the other 4 px of its 8 px hit area lie over the words' own padding. */
+	margin: 0 calc(-1 * var(--sp-1) / 2);
+	padding: 0;
+	border: 0;
+	background: transparent;
+	vertical-align: middle;
+	cursor: pointer;
+}
+.gap::before {
+	content: "";
+	position: absolute;
+	top: var(--sp-1);
+	bottom: var(--sp-1);
+	left: 50%;
+	width: var(--sp-1);
+	margin-left: calc(-1 * var(--sp-1) / 2);
+	border-radius: var(--r-xs);
+	background: var(--border-hi);
+	opacity: 0;
+	transition: opacity var(--motion-fast) var(--ease);
+}
+.row:hover .gap::before {
+	opacity: 0.35;
+}
+.gap:hover::before,
+.gap:focus-visible::before {
+	opacity: 1;
+	background: var(--fg-2);
+}
+/* A line he cut by hand, inside the row: the mark stays, as a reminder that the line ends there.
+   (The end of a row is a line end already, and needs none.) */
+.gap[data-join="true"]:not([data-end="true"])::before {
+	opacity: 0.45;
+}
+
+.menu {
+	position: absolute;
+	z-index: 5;
+	display: flex;
+	flex-direction: column;
+	min-width: 160px;
+	padding: var(--sp-1);
+	border: 1px solid var(--border);
+	border-radius: var(--r-sm);
+	background: var(--surface-hi);
+	box-shadow: var(--elev-pop);
+	user-select: none;
+}
+.menuItem {
+	padding: var(--sp-2) var(--sp-3);
+	border: 0;
+	border-radius: var(--r-xs);
+	background: transparent;
+	font: 400 12px/1.3 var(--font-body);
+	color: var(--fg);
+	text-align: left;
+	cursor: pointer;
+}
+.menuItem:hover {
+	background: var(--surface-3);
+}
+/* A title over a group of entries: not a button, never chosen. */
+.menuHeading {
+	padding: var(--sp-2) var(--sp-3) var(--sp-1);
+	font: 600 11px/1.3 var(--font-body);
+	color: var(--muted);
+	cursor: default;
+}
+
+/* Emphasis: a word that carries an entry is a little heavier and underlined by a neutral line.
+   A suggestion has a dashed line instead of a solid one; one that is not drawn is dimmed. */
+.word[data-emphasis],
+.plain[data-emphasis] {
+	font-weight: 600;
+	box-shadow: inset 0 -2px 0 var(--fg-2);
+}
+.word[data-emphasis-suggested="true"],
+.plain[data-emphasis-suggested="true"] {
+	box-shadow: none;
+	border-bottom: 1px dashed var(--meta);
+}
+.word[data-emphasis-off],
+.plain[data-emphasis-off] {
+	opacity: 0.6;
+}
+
+.tags {
+	display: flex;
+	flex-wrap: wrap;
+	gap: var(--sp-1);
+	margin-top: var(--sp-1);
+}
+.tag {
+	display: inline-flex;
+	align-items: center;
+	gap: var(--sp-1);
+	font: 400 11px/var(--sp-5) var(--font-body);
+	color: var(--muted);
+}
+.tag[data-off] {
+	opacity: 0.6;
+}
+.tagButton {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: var(--sp-5);
+	height: var(--sp-5);
+	padding: 0;
+	border: 0;
+	border-radius: var(--r-xs);
+	background: transparent;
+	color: var(--muted);
+	cursor: pointer;
+}
+.tagButton:hover {
+	background: var(--surface-3);
+	color: var(--fg);
+}
+.tagButton:focus-visible {
+	outline: 2px solid var(--accent-ring);
+	outline-offset: 1px;
+}
+
+/* A word that carries a speech graphic: a thin neutral line under it, set apart from emphasis's. */
+.word[data-graphic],
+.plain[data-graphic] {
+	text-decoration: underline dotted var(--meta);
+	text-underline-offset: 3px;
+}
+
+/* The small icons at the end of a row's words: its graphics, and "captions up here". */
+.marks {
+	display: inline-flex;
+	align-items: center;
+	gap: var(--sp-1);
+	margin-left: var(--sp-1);
+	color: var(--muted);
+	vertical-align: middle;
+}
+
+/* The star at the end of a row's words: shown on hover or focus, and always on a row that has
+   emphasis. It stays in the tab order while it is faint, so the keyboard can reach it. */
+.star {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: var(--sp-5);
+	height: var(--sp-5);
+	padding: 0;
+	margin-left: var(--sp-1);
+	border: 0;
+	border-radius: var(--r-xs);
+	background: transparent;
+	color: var(--muted);
+	vertical-align: middle;
+	opacity: 0;
+	cursor: pointer;
+	transition: opacity var(--motion-fast) var(--ease);
+}
+.row:hover .star,
+.star:focus-visible,
+.star[data-active="true"] {
+	opacity: 1;
+}
+.star:hover {
+	background: var(--surface-3);
+	color: var(--fg);
+}
+.star:focus-visible {
+	outline: 2px solid var(--accent-ring);
+	outline-offset: 1px;
+}
+
+/* A menu item that cannot be chosen: dim, still focusable, and its reason is read out. */
+.menuItem[aria-disabled="true"] {
+	color: var(--muted-soft);
+	cursor: default;
+}
+.menuItem[aria-disabled="true"]:hover {
+	background: transparent;
+}
+
+/* Text for a screen reader only. */
+.srOnly {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	margin: -1px;
+	padding: 0;
+	overflow: hidden;
+	clip: rect(0 0 0 0);
+	white-space: nowrap;
+	border: 0;
+}

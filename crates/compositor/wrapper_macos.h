@@ -13,6 +13,9 @@
 #include <libavutil/imgutils.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
+/* La matrice d'affichage d'un conteneur (clip de téléphone) : `av_display_rotation_get`,
+   lue à l'ouverture par `pipeline_macos::Decoder` (cf. `frame_rotation`). */
+#include <libavutil/display.h>
 #include <libswresample/swresample.h>
 /* Software decode path : swscale était déjà LIÉ (build.rs) sans être bindé.
    Conservé identique côté macOS pour que la symétrie avec cpu_frames_windows.rs

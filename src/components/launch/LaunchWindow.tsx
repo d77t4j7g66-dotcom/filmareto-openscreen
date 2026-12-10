@@ -8,7 +8,7 @@ import { canTurnMicrophoneOn } from "@/lib/microphoneAvailability";
 import { readCameraOnly, writeCameraOnly } from "@/lib/recordingMode";
 import { loadUserPreferences, saveUserPreferences } from "@/lib/userPreferences";
 import { nativeBridgeClient } from "@/native";
-import { canRecordMicrophone, getPlatform } from "@/utils/platformUtils";
+import { canRecordMicrophone, canRotateCamera, getPlatform } from "@/utils/platformUtils";
 import { type CameraDevice } from "../../hooks/useCameraDevices";
 import { useCameraHudSync } from "../../hooks/useCameraHudSync";
 import {
@@ -20,6 +20,7 @@ import { usePortalOwnsSource } from "../../hooks/usePortalOwnsSource";
 import { useRememberedSourceName } from "../../hooks/useRememberedSourceName";
 import { useScreenRecorder } from "../../hooks/useScreenRecorder";
 import type { WebcamQualityId } from "../../hooks/webcamCaptureTarget";
+import type { QuarterTurns } from "../../lib/camRotation";
 import { requestCameraAccess } from "../../lib/requestCameraAccess";
 import { Toaster } from "../ui/sonner";
 import {
@@ -136,6 +137,8 @@ export function LaunchWindow() {
 		setWebcamDeviceId,
 		webcamQuality,
 		setWebcamQuality,
+		webcamRotation,
+		setWebcamRotation,
 		webcamDeviceName,
 		setWebcamDeviceName,
 		cursorCaptureMode,
@@ -149,6 +152,7 @@ export function LaunchWindow() {
 		webcamDeviceId,
 		webcamDeviceName,
 		webcamQuality,
+		webcamRotation,
 		microphoneEnabled,
 		microphoneDeviceId,
 		microphoneDeviceName,
@@ -1028,6 +1032,7 @@ export function LaunchWindow() {
 			camDeviceId?: string;
 			camDeviceName?: string;
 			camQuality?: WebcamQualityId;
+			camRotation?: QuarterTurns;
 			micEnabled?: boolean;
 			micDeviceId?: string;
 			micDeviceName?: string;
@@ -1166,6 +1171,32 @@ export function LaunchWindow() {
 			persistRecordingPrefs({ camQuality: quality });
 		},
 		[controlsLocked, persistRecordingPrefs, setWebcamQuality],
+	);
+
+	const handleSelectCameraRotation = useCallback(
+		(rotation: QuarterTurns) => {
+			// Locked like the quality: a take is running with the picture as it began.
+			if (controlsLocked) return;
+			setWebcamRotation(rotation);
+			// The turn is kept per camera NAME. A camera chosen only by the enumeration's default
+			// has no name stored yet: it goes with the turn, or the turn would be kept under "no
+			// camera" and be lost when the name arrives.
+			const chosen = webcamDeviceId || selectedCameraId;
+			const label = cameraDevices.find((device) => device.deviceId === chosen)?.label;
+			persistRecordingPrefs({
+				camRotation: rotation,
+				...(webcamDeviceName || !label ? {} : { camDeviceName: label }),
+			});
+		},
+		[
+			cameraDevices,
+			controlsLocked,
+			persistRecordingPrefs,
+			selectedCameraId,
+			setWebcamRotation,
+			webcamDeviceId,
+			webcamDeviceName,
+		],
 	);
 
 	const toggleDeviceSettings = useCallback(() => {
@@ -1319,6 +1350,10 @@ export function LaunchWindow() {
 				"1440p": t("webcam.quality1440p"),
 				"2160p": t("webcam.quality2160p"),
 			},
+			cameraRotate: t("webcam.rotate"),
+			cameraRotateLeft: t("webcam.rotateLeft"),
+			cameraRotateRight: t("webcam.rotateRight"),
+			cameraRotationUnsupported: t("webcam.rotationUnsupported"),
 		}),
 		[t, tCommon],
 	);
@@ -1632,6 +1667,10 @@ export function LaunchWindow() {
 								checkingForUpdates={isCheckingForUpdates}
 								cameraQuality={webcamQuality}
 								onSelectCameraQuality={handleSelectCameraQuality}
+								cameraRotation={webcamRotation}
+								rotationSupported={canRotateCamera()}
+								rotationLocked={controlsLocked}
+								onSelectCameraRotation={handleSelectCameraRotation}
 								onSelectMic={handleSelectMicDevice}
 								onSelectCamera={handleSelectCameraDevice}
 								onCheckForUpdates={handleCheckForUpdates}

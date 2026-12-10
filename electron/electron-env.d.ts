@@ -457,6 +457,10 @@ interface Window {
 			success: boolean;
 			webcamVideoPath?: string;
 			offsetMs?: number;
+			/** The turn the recorder gave the camera file: stamped on `cameraTrack.rotation`. */
+			webcamRotation?: import("../src/lib/camRotation").QuarterTurns;
+			/** The turn of the take's own picture, for a camera-only take: `asset.video.rotation`. */
+			screenRotation?: import("../src/lib/camRotation").QuarterTurns;
 			error?: string;
 		}>;
 		readBinaryFile: (filePath: string) => Promise<{
@@ -487,11 +491,19 @@ interface Window {
 		) => Promise<import("./media/screenActivity").ScreenActivityResult>;
 		claudeStatus: () => Promise<import("./ai-edition/claude-subscription").ClaudeStatus>;
 		claudeSignIn: () => Promise<void>;
-		findFace: (filePath: string, durationSec: number) => Promise<{ x: number; y: number } | null>;
+		aiWorkspaceStatus: () => Promise<import("./ai-edition/ai-workspace").AiWorkspaceStatus>;
+		aiWorkspaceWrite: () => Promise<import("./ai-edition/ai-workspace").AiWorkspaceWriteResult>;
+		aiWorkspaceOpen: () => Promise<boolean>;
+		findFace: (
+			filePath: string,
+			durationSec: number,
+			rotation?: 0 | 90 | 180 | 270,
+		) => Promise<{ x: number; y: number } | null>;
 		findFaceTrack: (
 			filePath: string,
 			durationSec: number,
 			offsetSec?: number,
+			rotation?: 0 | 90 | 180 | 270,
 		) => Promise<
 			Array<{ t: number; x: number; y: number; h?: number }> | null | undefined | "busy"
 		>;
@@ -503,6 +515,7 @@ interface Window {
 		analyseTalkingHead: (
 			filePath: string,
 			durationSec: number,
+			rotation?: 0 | 90 | 180 | 270,
 		) => Promise<import("./media/talkingHead").TalkingHeadAnalysis>;
 		readFileChunk: (
 			filePath: string,
@@ -593,6 +606,12 @@ interface Window {
 		) => () => void;
 		getResolveExportEnabled: () => Promise<boolean>;
 		onResolveExportEnabledChanged: (callback: (enabled: boolean) => void) => () => void;
+		/** The Whisper model the next transcription loads; "medium" hears Greek much better. */
+		getTranscriptionModel: () => Promise<import("./stt/modelManager").WhisperSize>;
+		/** Stores the choice; answers with what is stored. Downloads nothing by itself. */
+		setTranscriptionModel: (
+			size: import("./stt/modelManager").WhisperSize,
+		) => Promise<import("./stt/modelManager").WhisperSize>;
 		/** Edit > Undo / Redo. On macOS the menu is the only route Cmd+Z has to the
 		 *  renderer at all — see `electron/edit-menu.ts`. */
 		onMenuUndo: (callback: () => void) => () => void;

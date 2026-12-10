@@ -49,6 +49,9 @@ pub struct TextSpec {
     pub background: [f32; 4],
     pub font_size_px: f32,
     pub font_family: String,
+    /// The shipped family drawn when `font_family` is not installed on this Mac. `None`: the text
+    /// asks for no fallback, and a missing font draws as CoreText answers (Helvetica).
+    pub font_fallback: Option<String>,
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
@@ -83,6 +86,8 @@ pub struct TextRunSpec {
     pub color: Option<[f32; 4]>,
     pub pill: Option<[f32; 4]>,
     pub font_family: Option<String>,
+    /// The shipped family drawn when the run's own `font_family` is not installed.
+    pub font_fallback: Option<String>,
     pub size_mul: f32,
     pub italic: bool,
     pub glow: Option<[f32; 4]>,
@@ -131,7 +136,16 @@ impl TextSpec {
         // Un mot au bord de la colonne dépasse de la moitié de ce qu'il gagne.
         let grows = self.runs.iter().map(|run| run.pop_peak.max(run.pop_hold)).fold(1.0, f32::max) - 1.0;
         let reach_px = self.font_size_px * (reach * 1.8).max(0.4) + grows * self.box_px[0] as f32 * 0.5;
-        reach_px.ceil().min(480.0) as u32
+        // A plate wider than the text overhangs a left-aligned box by its padding less the 0.2 em
+        // the text frame is inset by. Past 0.6 em the default margin clips it, so the texture
+        // keeps room for it (plus 2 px of antialiasing). Up to 0.6 em the margin is untouched.
+        let overhang_px = self
+            .fx
+            .as_ref()
+            .and_then(|fx| fx.line_plate)
+            .filter(|(_, _, pad_x_em, _)| *pad_x_em > 0.6)
+            .map_or(0.0, |(_, _, pad_x_em, _)| (pad_x_em - 0.2) * self.font_size_px + 2.0);
+        reach_px.max(overhang_px).ceil().min(480.0) as u32
     }
 
     /// Le temps de cette image, réduit à ce dont les pixels dépendent vraiment.
@@ -190,7 +204,12 @@ impl TextSpec {
         mix(self.valign.as_bytes());
         mix(&self.box_px[0].to_le_bytes());
         mix(&self.box_px[1].to_le_bytes());
-        // Ici seulement : les deux autres backends n'ont pas ces champs.
+        // Ici seulement : les deux autres backends n'ont pas ces champs. (Ils ne reçoivent pas le
+        // repli non plus : leur appelant a déjà choisi la famille, `text_fonts::drawn_family`.)
+        if let Some(fallback) = &self.font_fallback {
+            mix(&[0xff]);
+            mix(fallback.as_bytes());
+        }
         mix(format!(
             "{:?}{:?}{:?}{:?}{}{}",
             self.runs, self.stroke, self.shadow, self.fx, self.elapsed_ms, self.scene_ms
@@ -337,6 +356,9 @@ extern "C" {
     fn CGContextSetRGBFillColor(ctx: CFTypeRef, r: CGFloat, g: CGFloat, b: CGFloat, a: CGFloat);
     fn CGContextAddPath(ctx: CFTypeRef, path: CFTypeRef);
     fn CGContextFillPath(ctx: CFTypeRef);
+    fn CGContextStrokePath(ctx: CFTypeRef);
+    fn CGContextSetRGBStrokeColor(ctx: CFTypeRef, r: CGFloat, g: CGFloat, b: CGFloat, a: CGFloat);
+    fn CGContextSetLineWidth(ctx: CFTypeRef, width: CGFloat);
     fn CGContextSaveGState(ctx: CFTypeRef);
     fn CGContextRestoreGState(ctx: CFTypeRef);
     fn CGContextSetShadowWithColor(ctx: CFTypeRef, offset: CGSize, blur: CGFloat, color: CFTypeRef);
@@ -401,6 +423,8 @@ extern "C" {
     fn CTFontGetAscent(font: CFTypeRef) -> CGFloat;
     fn CTFontGetDescent(font: CFTypeRef) -> CGFloat;
     fn CTFontCopyFamilyName(font: CFTypeRef) -> CFTypeRef;
+    fn CTFontCopyFullName(font: CFTypeRef) -> CFTypeRef;
+    fn CTFontCopyPostScriptName(font: CFTypeRef) -> CFTypeRef;
     fn CTFontGetSymbolicTraits(font: CFTypeRef) -> u32;
 
     static kCTFontAttributeName: CFTypeRef;
@@ -603,6 +627,64 @@ unsafe fn cf_string_text(string: CFTypeRef) -> String {
     std::ffi::CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned()
 }
 
+/// Whether the font's own table anchors the final sigma (U+03C2) as a mark: LT Remark (every
+/// weight, shipped or installed) lists it among its GPOS mark glyphs, so any shaper (CoreText,
+/// HarfBuzz) moves it 837 units left onto the letter before, and "νέους" reads "νέω". The font
+/// is wrong, not the shaper, and no attribute switches the lookup off.
+unsafe fn final_sigma_is_a_mark(font: &CFOwned) -> bool {
+    CFOwned::new(CTFontCopyPostScriptName(font.get()))
+        .is_some_and(|name| cf_string_text(name.get()).starts_with("LTRemark"))
+}
+
+/// The text with the final sigma (ς) written as the plain sigma (σ) wherever the font that draws
+/// it anchors the ς as a mark: a wrong-form but readable letter, instead of a garbled word. The
+/// two are one UTF-16 unit and two UTF-8 bytes, so the runs' ranges stay valid.
+fn without_marked_final_sigma(content: &str, runs: &[(usize, usize, bool)], base: bool) -> String {
+    if !content.contains('\u{03C2}') {
+        return content.to_string();
+    }
+    let mut unit = 0usize;
+    content
+        .chars()
+        .map(|c| {
+            let at = unit;
+            unit += c.len_utf16();
+            let bad = runs
+                .iter()
+                .rev()
+                .find(|(start, len, _)| at >= *start && at < start + len)
+                .map_or(base, |(_, _, bad)| *bad);
+            if c == '\u{03C2}' && bad { '\u{03C3}' } else { c }
+        })
+        .collect()
+}
+
+/// Whether `name` is a font installed on this Mac. `CTFontCreateWithName` never fails: a name it
+/// does not know answers Helvetica. So the font is created and its answer compared with `name`,
+/// ignoring case, as its full name ("Baskerville Bold Italic"), its PostScript name
+/// ("CFAstyStd-Black") or its family ("Baskerville"). A font that really is the one asked for
+/// answers with one of the three; Helvetica, standing in for "No Such Font", answers with none.
+pub fn system_font_installed(name: &str) -> bool {
+    unsafe {
+        let Some(requested) = cf_string(name) else { return false };
+        let Some(font) =
+            CFOwned::new(CTFontCreateWithName(requested.get(), 12.0, std::ptr::null()))
+        else {
+            return false;
+        };
+        let wanted = name.to_lowercase();
+        let answers = [
+            CTFontCopyFullName(font.get()),
+            CTFontCopyPostScriptName(font.get()),
+            CTFontCopyFamilyName(font.get()),
+        ];
+        answers
+            .into_iter()
+            .filter_map(CFOwned::new)
+            .any(|answer| cf_string_text(answer.get()).to_lowercase() == wanted)
+    }
+}
+
 /// Les faces de `files` (`crate::text_fonts`), chacune tenue par un descripteur de SON fichier.
 ///
 /// Pas de résolution par nom, et c'est tout l'objet : une police installée qui porte le même
@@ -690,14 +772,33 @@ impl TextRasterizer {
     /// autres par nom. Gras/italique : une variante symbolique de la même famille. Si la famille
     /// n'a pas la variante, CoreText renvoie NULL — on garde alors la police de base plutôt que
     /// d'échouer sur un détail de style. Le gras d'une famille embarquée est déjà son fichier gras.
+    ///
+    /// `fallback`, une famille embarquée que le texte demande : si `family` n'est pas embarquée
+    /// ET n'est pas installée, c'est elle qui se dessine à sa place, comme si le texte l'avait
+    /// nommée (donc avec son gras et son italique à elle). CoreText ne dit jamais « absente » : il
+    /// répond Helvetica, d'où la comparaison de noms de `system_font_installed`. `None` : comme
+    /// toujours, sans même interroger CoreText.
     unsafe fn font_for(
         &self,
         family: &str,
+        fallback: Option<&str>,
         bold: bool,
         italic: bool,
         size: CGFloat,
     ) -> Result<CFOwned> {
-        let base_font = match self.shipped_font(family, bold, size) {
+        let (family, shipped_font) = match self.shipped_font(family, bold, size) {
+            Some(font) => (family, Some(font)),
+            None => match fallback
+                .and_then(|fallback| {
+                    self.shipped_font(fallback, bold, size).map(|font| (fallback, font))
+                })
+                .filter(|_| !system_font_installed(family))
+            {
+                Some((fallback, font)) => (fallback, Some(font)),
+                None => (family, None),
+            },
+        };
+        let base_font = match shipped_font {
             Some(font) => font,
             None => {
                 let name = cf_string(family);
@@ -772,9 +873,19 @@ impl TextRasterizer {
                 );
             }
             if run.font_family.is_some() || run.italic || run.size_mul != 1.0 {
-                let family = run.font_family.as_deref().unwrap_or(&spec.font_family);
-                let font =
-                    self.font_for(family, spec.bold, run.italic, size * run.size_mul as CGFloat)?;
+                // A run with its own family brings its own fallback; one that keeps the base
+                // family keeps the base fallback with it.
+                let (family, fallback) = match run.font_family.as_deref() {
+                    Some(own) => (own, run.font_fallback.as_deref()),
+                    None => (spec.font_family.as_str(), spec.font_fallback.as_deref()),
+                };
+                let font = self.font_for(
+                    family,
+                    fallback,
+                    spec.bold,
+                    run.italic,
+                    size * run.size_mul as CGFloat,
+                )?;
                 CFAttributedStringSetAttribute(text.get(), range, kCTFontAttributeName, font.get());
             }
         }
@@ -866,12 +977,32 @@ impl TextRasterizer {
         box_h: CGFloat,
         data: *mut u8,
     ) -> Result<()> {
-        let content =
-            cf_string(&spec.content).ok_or_else(|| anyhow!("CFStringCreateWithBytes NULL"))?;
-
         // --- police ---
         let size = spec.font_size_px.max(1.0) as CGFloat;
-        let font = self.font_for(&spec.font_family, spec.bold, spec.italic, size)?;
+        let font = self.font_for(
+            &spec.font_family,
+            spec.font_fallback.as_deref(),
+            spec.bold,
+            spec.italic,
+            size,
+        )?;
+        // A run with a font of its own is checked with it (the base font otherwise).
+        let run_marks: Vec<(usize, usize, bool)> = spec
+            .runs
+            .iter()
+            .filter(|run| run.font_family.is_some())
+            .filter_map(|run| {
+                let own = run.font_family.as_deref()?;
+                let font = self
+                    .font_for(own, run.font_fallback.as_deref(), spec.bold, run.italic, size)
+                    .ok()?;
+                Some((run.start, run.len, final_sigma_is_a_mark(&font)))
+            })
+            .collect();
+        let content_text =
+            without_marked_final_sigma(&spec.content, &run_marks, final_sigma_is_a_mark(&font));
+        let content =
+            cf_string(&content_text).ok_or_else(|| anyhow!("CFStringCreateWithBytes NULL"))?;
 
         // --- couleur ---
         let components: [CGFloat; 4] = [
@@ -1084,6 +1215,45 @@ impl TextRasterizer {
                 );
                 CGContextAddPath(ctx, path.get());
                 CGContextFillPath(ctx);
+                // Le contour court le long de la plaque, rentré d'une demi-épaisseur : il reste
+                // dans le rectangle de la plaque et la marge de la texture ne le rogne pas.
+                // Un contour sans largeur ne dessine rien : CoreGraphics en ferait un filet d'un pixel.
+                if let Some((stroke, em)) = spec
+                    .fx
+                    .as_ref()
+                    .and_then(|fx| fx.plate_stroke)
+                    .filter(|(_, em)| *em > 0.0)
+                {
+                    // Never wider than the plate's smaller side, so the inset path cannot invert.
+                    let width = (em as CGFloat * font_px)
+                        .clamp(0.0, plate.size.width.min(plate.size.height));
+                    let half = width * 0.5;
+                    let inset = CGRect {
+                        origin: CGPoint { x: plate.origin.x + half, y: plate.origin.y + half },
+                        size: CGSize {
+                            width: (plate.size.width - width).max(0.0),
+                            height: (plate.size.height - width).max(0.0),
+                        },
+                    };
+                    let inner = (radius - half).max(0.0);
+                    let outline = CFOwned::new(CGPathCreateWithRoundedRect(
+                        inset,
+                        inner,
+                        inner,
+                        std::ptr::null(),
+                    ))
+                    .ok_or_else(|| anyhow!("CGPathCreateWithRoundedRect NULL"))?;
+                    CGContextSetRGBStrokeColor(
+                        ctx,
+                        stroke[0] as CGFloat,
+                        stroke[1] as CGFloat,
+                        stroke[2] as CGFloat,
+                        stroke[3] as CGFloat,
+                    );
+                    CGContextSetLineWidth(ctx, width);
+                    CGContextAddPath(ctx, outline.get());
+                    CGContextStrokePath(ctx);
+                }
             }
         }
 
@@ -1681,6 +1851,7 @@ mod tests {
             background: [0.0, 0.0, 0.0, 0.0],
             font_size_px: 48.0,
             font_family: "Helvetica".into(),
+            font_fallback: None,
             bold: false,
             italic: false,
             underline: false,
@@ -1711,6 +1882,7 @@ mod tests {
             color: Some([1.0, 0.0, 0.0, 1.0]),
             pill: None,
             font_family: None,
+            font_fallback: None,
             size_mul: 1.0,
             italic: false,
             glow: None,
@@ -1740,6 +1912,43 @@ mod tests {
     }
 
     /// Rastérise et rend les octets BGRA, ou `None` si la machine n'a pas de device Metal.
+    /// LT Remark anchors the final sigma as a mark (837 units to the left): "νέους" read "νέω".
+    /// The ς is drawn as a σ there, so the word keeps its width; other fonts keep the ς.
+    #[test]
+    fn a_final_sigma_in_lt_remark_does_not_collapse_the_word() {
+        let raster = raster_of_the_repo_fonts();
+        let ink = |family: &str, text: &str| {
+            let mut s = spec(text);
+            s.font_family = family.into();
+            s.font_size_px = 100.0;
+            s.box_px = [700, 200];
+            s.align = "left".into();
+            let (px, w, h) = raster_bgra_with(&raster, &s)?;
+            let (mut lo, mut hi) = (w, 0);
+            for y in 0..h {
+                for x in 0..w {
+                    if px[(y * w + x) * 4 + 3] > 40 {
+                        lo = lo.min(x);
+                        hi = hi.max(x);
+                    }
+                }
+            }
+            Some((hi - lo, px))
+        };
+        let Some((final_w, final_px)) = ink("LT Remark Black Italic", "νέους") else { return };
+        let (medial_w, medial_px) = ink("LT Remark Black Italic", "νέουσ").unwrap();
+        // Before the fix the ς sat on the υ: 206 px against 273 for the plain-sigma word.
+        assert!(final_w + 4 >= medial_w, "νέους {final_w} px, νέουσ {medial_w} px");
+        assert!(final_px == medial_px, "the ς is drawn as the σ");
+        // A font that places the ς itself is left alone.
+        let (geologica_final, _) = ink("Geologica Black", "νέους").unwrap();
+        let (geologica_medial, _) = ink("Geologica Black", "νέουσ").unwrap();
+        assert_ne!(geologica_final, geologica_medial, "Geologica keeps the ς");
+        assert!(without_marked_final_sigma("ους", &[], false) == "ους");
+        assert!(without_marked_final_sigma("ους", &[(0, 3, true)], false) == "ουσ");
+        assert!(without_marked_final_sigma("ους ους", &[(4, 3, true)], false) == "ους ουσ");
+    }
+
     fn raster_bgra(spec: &TextSpec) -> Option<(Vec<u8>, usize, usize)> {
         raster_bgra_with(&TextRasterizer::new().expect("TextRasterizer::new"), spec)
     }
@@ -1887,6 +2096,187 @@ mod tests {
         crate::text_fonts::assert_distinct_blocks(&blocks);
     }
 
+    /// A rasteriser holding the shipped faces only, built from the repository files as the app
+    /// builds it from its own.
+    fn raster_of_the_repo_fonts() -> TextRasterizer {
+        let files = crate::text_fonts::font_files_in(&crate::text_fonts::repo_fonts_dir());
+        TextRasterizer {
+            faces: Box::leak(unsafe { load_faces(&files) }.into_boxed_slice()),
+            still: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The names CoreText gives a font: family, full name, PostScript name.
+    unsafe fn names_of(font: &CFOwned) -> [String; 3] {
+        let name = |copy: unsafe extern "C" fn(CFTypeRef) -> CFTypeRef| {
+            cf_string_text(CFOwned::new(copy(font.get())).expect("name").get())
+        };
+        [name(CTFontCopyFamilyName), name(CTFontCopyFullName), name(CTFontCopyPostScriptName)]
+    }
+
+    #[test]
+    fn a_font_is_installed_when_coretext_answers_with_that_font() {
+        assert!(system_font_installed("Helvetica"));
+        assert!(system_font_installed("Baskerville Bold Italic"));
+        assert!(system_font_installed("baskerville bold italic"));
+        // CoreText answers Helvetica for a name it does not know: that is not "installed".
+        assert!(!system_font_installed("No Such Font 7e1c9"));
+    }
+
+    #[test]
+    fn a_missing_font_falls_back_only_when_a_fallback_is_given() {
+        let raster = raster_of_the_repo_fonts();
+        let font = |family: &str, fallback: Option<&str>, bold: bool| unsafe {
+            names_of(&raster.font_for(family, fallback, bold, false, 40.0).unwrap())
+        };
+        let missing = "No Such Font 7e1c9";
+        assert_eq!(font(missing, Some("Geologica Black"), false)[0], "Geologica Black");
+        assert_eq!(font(missing, None, false)[0], "Helvetica");
+        // An installed font keeps its own face whatever the fallback.
+        assert_eq!(font("Baskerville Bold Italic", Some("Geologica Black"), false)[0], "Baskerville");
+        // A shipped family is drawn as it is.
+        assert_eq!(font("Inter", Some("Geologica Black"), false)[0], "Inter");
+        // The fallback is the shipped face itself, bold or not: no synthetic bold on top of it.
+        for bold in [false, true] {
+            assert_eq!(
+                font(missing, Some("Geologica Black"), bold),
+                font("Geologica Black", None, bold),
+                "bold={bold}"
+            );
+        }
+        // A fallback that does not ship is no fallback.
+        assert_eq!(font(missing, Some("Also Missing 7e1c9"), false)[0], "Helvetica");
+    }
+
+    /// The listed families are the families of the files, both ways: the Linux and Windows
+    /// backends decide "shipped" from that list.
+    #[test]
+    fn every_listed_family_is_a_family_of_the_embedded_files() {
+        let raster = raster_of_the_repo_fonts();
+        let mut drawn: Vec<&str> = raster.faces.iter().map(|face| face.family.as_str()).collect();
+        drawn.sort();
+        drawn.dedup();
+        let mut listed: Vec<&str> = crate::text_fonts::SHIPPED_FAMILIES
+            .iter()
+            .chain(crate::text_fonts::SINGLE_FACE_FAMILIES.iter())
+            .copied()
+            .collect();
+        listed.sort();
+        assert_eq!(drawn, listed);
+    }
+
+    #[test]
+    fn a_fallback_changes_the_cache_key() {
+        let plain = spec("Bonjour");
+        let mut asked = plain.clone();
+        asked.font_fallback = Some("Geologica Black".into());
+        let mut other = plain.clone();
+        other.font_fallback = Some("Inter".into());
+        assert_ne!(plain.cache_key(), asked.cache_key());
+        assert_ne!(asked.cache_key(), other.cache_key());
+    }
+
+    /// From the spec to the pixels: the base text, and a run that keeps the base family.
+    #[test]
+    fn a_missing_font_is_drawn_in_the_fallback_the_text_asks_for() {
+        let raster = raster_of_the_repo_fonts();
+        let run = TextRunSpec {
+            start: 0,
+            len: 5,
+            color: None,
+            pill: None,
+            font_family: None,
+            font_fallback: None,
+            size_mul: 1.5,
+            italic: false,
+            glow: None,
+            fill: None,
+            pop_peak: 1.0,
+            pop_hold: 1.0,
+            hide: false,
+            pill_from: None,
+        };
+        for runs in [Vec::new(), vec![run]] {
+            let mut missing = spec("Hamburgefonstiv");
+            missing.font_family = "No Such Font 7e1c9".into();
+            missing.font_size_px = 60.0;
+            missing.box_px = [900, 140];
+            missing.runs = runs;
+            let mut asked = missing.clone();
+            asked.font_fallback = Some("Geologica Black".into());
+            let mut direct = missing.clone();
+            direct.font_family = "Geologica Black".into();
+
+            let Some((fallback_px, _, _)) = raster_bgra_with(&raster, &asked) else { return };
+            let (direct_px, _, _) = raster_bgra_with(&raster, &direct).unwrap();
+            let (helvetica_px, _, _) = raster_bgra_with(&raster, &missing).unwrap();
+            let runs = missing.runs.len();
+            assert!(fallback_px == direct_px, "{runs} run(s): not drawn in Geologica Black");
+            assert!(helvetica_px != direct_px, "{runs} run(s): the font is not missing");
+        }
+    }
+
+    /// A run on a family this Mac lacks draws in the run's own fallback.
+    #[test]
+    fn a_run_with_a_missing_font_draws_in_its_fallback() {
+        let raster = raster_of_the_repo_fonts();
+        let run = |family: &str, fallback: Option<&str>| TextRunSpec {
+            start: 3,
+            len: 2,
+            color: None,
+            pill: None,
+            font_family: Some(family.into()),
+            font_fallback: fallback.map(String::from),
+            size_mul: 1.0,
+            italic: false,
+            glow: None,
+            fill: None,
+            pop_peak: 1.0,
+            pop_hold: 1.0,
+            hide: false,
+            pill_from: None,
+        };
+        let with = |run: TextRunSpec| {
+            let mut s = spec("AB CD");
+            s.font_size_px = 60.0;
+            s.box_px = [500, 140];
+            s.runs = vec![run];
+            s
+        };
+        let asked = with(run("No Such Font 7e1c9", Some("Geologica Black")));
+        let direct = with(run("Geologica Black", None));
+        let unasked = with(run("No Such Font 7e1c9", None));
+        let Some((fallback_px, _, _)) = raster_bgra_with(&raster, &asked) else { return };
+        let (direct_px, _, _) = raster_bgra_with(&raster, &direct).unwrap();
+        let (helvetica_px, _, _) = raster_bgra_with(&raster, &unasked).unwrap();
+        assert!(fallback_px == direct_px, "the run is not drawn in Geologica Black");
+        assert!(helvetica_px != direct_px, "the font is not missing");
+    }
+
+    #[test]
+    fn a_run_fallback_changes_the_cache_key() {
+        let mut plain = spec("AB CD");
+        plain.runs = vec![TextRunSpec {
+            start: 3,
+            len: 2,
+            color: None,
+            pill: None,
+            font_family: Some("No Such Font 7e1c9".into()),
+            font_fallback: None,
+            size_mul: 1.0,
+            italic: false,
+            glow: None,
+            fill: None,
+            pop_peak: 1.0,
+            pop_hold: 1.0,
+            hide: false,
+            pill_from: None,
+        }];
+        let mut asked = plain.clone();
+        asked.runs[0].font_fallback = Some("Geologica Black".into());
+        assert_ne!(plain.cache_key(), asked.cache_key());
+    }
+
     /// Le texte n'est pas retourné. Le test regarde où est l'encre plutôt que de faire
     /// confiance au sens du CTM : c'est la seule façon de distinguer « bien orienté » de
     /// « retourné », et le retournement était un vrai bug de ce fichier.
@@ -1996,6 +2386,120 @@ mod tests {
             px0 < gx0 && px1 > gx1,
             "la plaque ({px0}..{px1}) ne dépasse pas les glyphes ({gx0}..{gx1})"
         );
+    }
+
+    fn plated(content: &str, stroke: Option<([f32; 4], f32)>, pad_x_em: f32) -> TextSpec {
+        let mut s = spec(content);
+        s.font_size_px = 64.0;
+        s.box_px = [400, 200];
+        s.fx = Some(TextFx {
+            line_plate: Some(([0.0, 0.0, 0.0, 1.0], 0.3, pad_x_em, 0.2)),
+            plate_block: true,
+            plate_stroke: stroke,
+            ..TextFx::default()
+        });
+        s
+    }
+
+    /// Un contour de plaque : blanc sur le bord intérieur de la plaque noire, qui ne grandit pas.
+    #[test]
+    fn a_plate_with_a_stroke_has_an_outline() {
+        let white = ([1.0, 1.0, 1.0, 1.0], 0.1);
+        let Some((plain, w, h)) = raster_bgra(&plated("AB", None, 0.5)) else { return };
+        let (with, _, _) = raster_bgra(&plated("AB", Some(white), 0.5)).unwrap();
+        let (px0, py0, px1, py1) = ink_bounds(&plain, w, h);
+        let (sx0, sy0, sx1, sy1) = ink_bounds(&with, w, h);
+        assert_eq!((px0, py0, px1, py1), (sx0, sy0, sx1, sy1), "le contour change les bornes");
+        let at = |px: &[u8], x: usize, y: usize| {
+            let i = (y * w + x) * 4;
+            (px[i + 2], px[i + 1], px[i])
+        };
+        let mid = (py0 + py1) / 2;
+        // 0.1 em à 64 px = 6.4 px ; le milieu du trait est à 3.2 px du bord de la plaque.
+        let edge = px0 + 3;
+        let (r, g, b) = at(&with, edge, mid);
+        assert!(r > 200 && g > 200 && b > 200, "pas de blanc au bord : {r},{g},{b}");
+        let (r, g, b) = at(&plain, edge, mid);
+        assert!(r < 40 && g < 40 && b < 40, "sans contour le bord n'est pas noir : {r},{g},{b}");
+        // Bien à l'intérieur, entre le bord et la première lettre : noir.
+        let inside = px0 + 14;
+        let (r, g, b) = at(&with, inside, mid);
+        assert!(r < 40 && g < 40 && b < 40, "l'intérieur n'est pas noir : {r},{g},{b}");
+    }
+
+    #[test]
+    fn a_plate_stroke_changes_the_cache_key() {
+        let a = plated("AB", None, 0.5);
+        let b = plated("AB", Some(([1.0; 4], 0.1)), 0.5);
+        let c = plated("AB", Some(([1.0; 4], 0.2)), 0.5);
+        assert_ne!(a.cache_key(), b.cache_key());
+        assert_ne!(b.cache_key(), c.cache_key());
+    }
+
+    /// Task 10 places the box at `plate.left + padX*size - 0.2*size`. The plate then overhangs the
+    /// box on the left by padX - 0.2 em, by design, and the texture margin must not clip it.
+    #[test]
+    fn a_left_aligned_block_plate_is_not_clipped_by_its_texture() {
+        let size = 64.0_f32;
+        let pad_x = 0.7_f32;
+        let probe = plated("AB", None, pad_x);
+        let Some((ink, w, h)) = raster_bgra(&TextSpec {
+            fx: None,
+            align: "left".into(),
+            ..probe.clone()
+        }) else {
+            return;
+        };
+        let (gx0, _, gx1, _) = ink_bounds(&ink, w, h);
+        let ink_w = (gx1 - gx0 + 1) as f32;
+        let box_w = ink_w + (pad_x + 0.2) * size;
+        let mut s = plated("AB", None, pad_x);
+        s.align = "left".into();
+        s.box_px = [box_w.ceil() as u32, 200];
+        let (px, w, h) = raster_bgra(&s).unwrap();
+        let margin = s.margin_px() as usize;
+        let (x0, _, x1, _) = ink_bounds(&px, w, h);
+        // The plate overhangs the box on the left by padX - 0.2 em, into the texture's margin.
+        let expected = margin as f32 - (pad_x - 0.2) * size;
+        assert!(x0 >= 1, "la plaque est rognée à gauche : x0={x0}, marge {margin}");
+        assert!((x0 as f32 - expected).abs() <= 3.0, "bord gauche {x0}, attendu {expected}");
+        let box_right = margin + s.box_px[0] as usize;
+        assert!(x1 < box_right + 4 && x1 + 1 < w, "la plaque sort de la boîte : x1={x1}");
+    }
+
+    /// Margins of plates with padX up to 0.6 em are exactly what they were before the overhang
+    /// rule (old plain 0.56 renders stay byte-identical); wider plates get room.
+    #[test]
+    fn the_margin_only_grows_for_plates_wider_than_0_6_em() {
+        // Pre-change formula: ceil(size * 0.4), the default reach.
+        for (size, old) in [(30.0_f32, 12u32), (53.0, 22)] {
+            for pad_x in [0.56_f32, 0.6] {
+                let mut s = plated("AB", None, pad_x);
+                s.font_size_px = size;
+                assert_eq!(s.margin_px(), old, "size {size}, padX {pad_x}");
+            }
+            let mut s = plated("AB", None, 0.7);
+            s.font_size_px = size;
+            assert!(s.margin_px() as f32 >= 0.5 * size, "size {size}: wide plate clipped");
+        }
+    }
+
+    /// Un contour de largeur nulle (ou négative) ne dessine rien : pas un filet d'un pixel.
+    #[test]
+    fn a_plate_stroke_of_no_width_draws_nothing() {
+        let Some((plain, _, _)) = raster_bgra(&plated("AB", None, 0.5)) else { return };
+        for em in [0.0_f32, -0.1] {
+            let (with, _, _) = raster_bgra(&plated("AB", Some(([1.0; 4], em)), 0.5)).unwrap();
+            assert!(with == plain, "un contour de {em} em a laissé un trait");
+        }
+    }
+
+    #[test]
+    fn a_plate_stroke_never_outgrows_the_plate() {
+        let huge = ([1.0, 1.0, 1.0, 1.0], 9.0);
+        let Some((plain, w, h)) = raster_bgra(&plated("AB", None, 0.5)) else { return };
+        let (with, _, _) = raster_bgra(&plated("AB", Some(huge), 0.5)).unwrap();
+        assert_eq!(ink_bounds(&plain, w, h), ink_bounds(&with, w, h));
     }
 
     /// Un texte plus haut que sa boîte se coupe en BAS. Le centrer puis le rogner des deux

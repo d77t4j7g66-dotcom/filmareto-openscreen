@@ -171,6 +171,81 @@ describe("app settings store", () => {
 		expect(new AppSettingsStore(dir).getSnapshot().recording.camQuality).toBe("2160p");
 	});
 
+	it("keeps the camera's turn per camera name, and a camera never seen is not turned", () => {
+		const dir = temp();
+		const store = new AppSettingsStore(dir);
+		store.setRecordingPreferences({ camDeviceName: "Sony ZV-E10", camRotation: 90 });
+		expect(store.getSnapshot().recording).toMatchObject({
+			camDeviceName: "Sony ZV-E10",
+			camRotation: 90,
+		});
+
+		// Another camera starts at 0 and keeps its own turn; the Sony's is still there.
+		store.setRecordingPreferences({ camDeviceName: "FaceTime HD Camera" });
+		expect(store.getSnapshot().recording.camRotation).toBe(0);
+		store.setRecordingPreferences({ camRotation: 180 });
+		expect(store.getSnapshot().recording.camRotation).toBe(180);
+		store.setRecordingPreferences({ camDeviceName: "Sony ZV-E10" });
+		expect(store.getSnapshot().recording.camRotation).toBe(90);
+
+		// And it survives a restart.
+		expect(new AppSettingsStore(dir).getSnapshot().recording.camRotation).toBe(90);
+	});
+
+	it("names the camera the same way Chromium and AVFoundation do", () => {
+		const store = new AppSettingsStore(temp());
+		store.setRecordingPreferences({ camDeviceName: "Sony ZV-E10 (054c:0e1f)", camRotation: 270 });
+		store.setRecordingPreferences({ camDeviceName: "Sony ZV-E10" });
+		expect(store.getSnapshot().recording.camRotation).toBe(270);
+	});
+
+	it("takes the turn with the name in one patch, whichever order the keys come in", () => {
+		const store = new AppSettingsStore(temp());
+		store.setRecordingPreferences({ camRotation: 90, camDeviceName: "Sony" });
+		expect(store.getSnapshot().recording.camRotation).toBe(90);
+		store.setRecordingPreferences({ camDeviceName: "Other" });
+		expect(store.getSnapshot().recording.camRotation).toBe(0);
+	});
+
+	it("turning a camera back to 0 forgets it, and other patches leave the turn alone", () => {
+		const dir = temp();
+		const store = new AppSettingsStore(dir);
+		store.setRecordingPreferences({ camDeviceName: "Sony", camRotation: 90 });
+		store.setRecordingPreferences({ camEnabled: true, camQuality: "1080p" });
+		expect(store.getSnapshot().recording.camRotation).toBe(90);
+
+		store.setRecordingPreferences({ camRotation: 0 });
+		expect(store.getSnapshot().recording.camRotation).toBe(0);
+		const onDisk = JSON.parse(readFileSync(path.join(dir, "recording-settings.json"), "utf8"));
+		expect(onDisk.camRotations).toEqual({});
+		// The map is the stored form; the scalar is only what the snapshot answers.
+		expect(onDisk).not.toHaveProperty("camRotation");
+	});
+
+	it("rejects a turn that is not a quarter turn, and reads a bad file as not turned", () => {
+		const dir = temp();
+		const store = new AppSettingsStore(dir);
+		expect(() => store.setRecordingPreferences({ camRotation: 45 as never })).toThrow(TypeError);
+		expect(() => store.setRecordingPreferences({ camRotation: "90" as never })).toThrow(TypeError);
+
+		writeFileSync(
+			path.join(dir, "recording-settings.json"),
+			JSON.stringify({ camDeviceName: "Sony", camRotations: { Sony: 45 } }),
+			"utf8",
+		);
+		expect(new AppSettingsStore(dir).getSnapshot().recording.camRotation).toBe(0);
+	});
+
+	it("reads a settings file written before the camera could be turned", () => {
+		const dir = temp();
+		writeFileSync(
+			path.join(dir, "recording-settings.json"),
+			JSON.stringify({ camDeviceName: "Sony" }),
+			"utf8",
+		);
+		expect(new AppSettingsStore(dir).getSnapshot().recording.camRotation).toBe(0);
+	});
+
 	it("keeps the Resolve export off by default, persists it and leaves other settings alone", () => {
 		const dir = temp();
 		const store = new AppSettingsStore(dir);
@@ -181,5 +256,84 @@ describe("app settings store", () => {
 		expect(reread.resolveExportEnabled).toBe(true);
 		expect(reread.recording.micEnabled).toBe(true);
 		expect(store.setResolveExportEnabled(false).resolveExportEnabled).toBe(false);
+	});
+
+	// The larger Whisper model is one app-wide choice, kept at the top of the settings file beside
+	// the Resolve export switch: a file written before it existed has no key.
+	it("reads the transcription model as small unless the file says medium", () => {
+		const dir = temp();
+		const file = path.join(dir, "recording-settings.json");
+		const store = new AppSettingsStore(dir);
+		expect(store.getSnapshot().transcriptionModel).toBe("small");
+
+		writeFileSync(file, JSON.stringify({ micEnabled: true }), "utf8");
+		expect(store.getSnapshot().transcriptionModel).toBe("small");
+		for (const bad of ['"large"', '"Medium"', "true", "1", "null", '{"size":"medium"}']) {
+			writeFileSync(file, `{"transcriptionModel":${bad}}`, "utf8");
+			expect(store.getSnapshot().transcriptionModel).toBe("small");
+		}
+		writeFileSync(file, "{broken", "utf8");
+		expect(store.getSnapshot().transcriptionModel).toBe("small");
+
+		writeFileSync(file, JSON.stringify({ transcriptionModel: "medium" }), "utf8");
+		expect(store.getSnapshot().transcriptionModel).toBe("medium");
+		writeFileSync(file, JSON.stringify({ transcriptionModel: "small" }), "utf8");
+		expect(store.getSnapshot().transcriptionModel).toBe("small");
+	});
+
+	it("persists the transcription model and leaves every other setting alone", () => {
+		const dir = temp();
+		const file = path.join(dir, "recording-settings.json");
+		const store = new AppSettingsStore(dir);
+		const source = {
+			platform: "darwin",
+			kind: "screen",
+			id: "screen:1",
+			name: "Display",
+			displayId: "1",
+		} as const;
+		store.setRecordingPreferences({ micEnabled: true, autoZoomEnabled: false });
+		store.setLastSource(source);
+		store.setResolveExportEnabled(true);
+
+		expect(store.setTranscriptionModel("medium").transcriptionModel).toBe("medium");
+		expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({
+			transcriptionModel: "medium",
+			micEnabled: true,
+			autoZoomEnabled: false,
+			lastSource: source,
+			resolveExportEnabled: true,
+		});
+		expect(new AppSettingsStore(dir).getSnapshot()).toMatchObject({
+			transcriptionModel: "medium",
+			resolveExportEnabled: true,
+			lastSource: source,
+			recording: { micEnabled: true, autoZoomEnabled: false },
+		});
+
+		// A recording write keeps the choice: it rewrites the whole file around its own keys.
+		store.setRecordingPreferences({ camEnabled: true });
+		expect(store.getSnapshot().transcriptionModel).toBe("medium");
+		expect(store.setTranscriptionModel("small").transcriptionModel).toBe("small");
+		expect(store.getSnapshot().recording).toMatchObject({ micEnabled: true, camEnabled: true });
+	});
+
+	it("rejects a transcription model it cannot load", () => {
+		const dir = temp();
+		const store = new AppSettingsStore(dir);
+		store.setTranscriptionModel("medium");
+		for (const bad of ["large", "", null, 3, undefined]) {
+			expect(() => store.setTranscriptionModel(bad as never)).toThrow(TypeError);
+		}
+		expect(store.getSnapshot().transcriptionModel).toBe("medium");
+	});
+
+	it("keeps the transcription model out of the recording preferences", () => {
+		expect(DEFAULT_RECORDING_PREFERENCES).not.toHaveProperty("transcriptionModel");
+		expect(() =>
+			new AppSettingsStore(temp()).setRecordingPreferences({
+				transcriptionModel: "medium",
+			} as never),
+		).toThrow(/unknown recording preference/);
 	});
 });

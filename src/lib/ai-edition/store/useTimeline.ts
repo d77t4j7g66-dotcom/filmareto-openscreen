@@ -21,9 +21,8 @@ import type {
 	SceneChoice,
 	ZoomMotion,
 } from "@/components/video-editor/types";
-import { DEFAULT_ANNOTATION_STYLE } from "@/components/video-editor/types";
 import { useScopedT } from "@/contexts/I18nContext";
-import { toastText } from "@/i18n/toastText";
+import { toastCountText, toastText } from "@/i18n/toastText";
 import { patchKeycaps } from "@/lib/ai-edition/annotations/keycapLayout";
 import {
 	coverAxis,
@@ -34,15 +33,11 @@ import {
 	type YappingPlan,
 } from "@/lib/ai-edition/timeline/yapping";
 import { DEFAULT_TEXT_PLATE } from "../annotations/background";
-import { type GraphicTemplate, graphicFrameSize } from "../annotations/graphics";
+import { type GraphicTemplate, graphicFrameSize, graphicRegion } from "../annotations/graphics";
 import { fitTextBox } from "../annotations/placement";
-import { sourceSpanToTimelineSpans } from "../captions/cues";
-import {
-	captionStyleOf,
-	captionStylePatch,
-	getCaptionSettings,
-	patchCaptionSettings,
-} from "../captions/settings";
+import { deriveCaptionAndGraphicLayers, sourceSpanToTimelineSpans } from "../captions/cues";
+import { getCaptionSettings, patchCaptionSettings } from "../captions/settings";
+import { getCaptionTranslations } from "../captions/translations";
 import {
 	collapseTracksToPills,
 	patchAudioTrack,
@@ -50,6 +45,13 @@ import {
 	removeAudioTrack as removeAudioTrackInDocument,
 	trackGroupId,
 } from "../document/audioTracks";
+import {
+	type CameraPicture,
+	type QuarterTurns,
+	rotationOfPicture,
+	turnedSize,
+	withCameraRotation,
+} from "../document/cameraRotation";
 import { mainTakeIsCamera } from "../document/cameraTake";
 import { cameraZoomDefaultFocus, moveTakesZoomsToCameraLane } from "../document/cameraZooms";
 import { createId } from "../document/ids";
@@ -68,7 +70,10 @@ import {
 	resequenceClips,
 	setClipSourceRange,
 } from "../document/timeline";
-import { applyTranscriptionResult } from "../document/transcript";
+import { applyTranscriptionResult, notKeptCount } from "../document/transcript";
+import { lookTitleStyle } from "../looks/graphicsStyle";
+import { withDefaultLookForEdit } from "../looks/project";
+import { lookKindForAspect, readProjectLook } from "../looks/read";
 import type {
 	AxcutAudioTrack,
 	AxcutClipCropRegion,
@@ -86,6 +91,7 @@ import { assetCameraSource, hasAnyClipWithCamera } from "../timeline/camera";
 import { isCameraPunchIn, planCameraPunchIns, samePunchIns } from "../timeline/cameraPunchIns";
 import { probeAudioDuration, probeVideoDimensions, probeVideoDuration } from "../timeline/duration";
 import type { FacePoint } from "../timeline/faceTrack";
+import { keycapCentreY, keycapHeightPct, pillBusy } from "../timeline/keycapPlace";
 import type { KeycapPlan } from "../timeline/keycaps";
 import type { SmartCutPlan } from "../timeline/smart-cuts";
 import {
@@ -319,8 +325,12 @@ export function useTimeline() {
 	// asset at most once per session, even on failure, so a file that can't be probed doesn't
 	// spin the effect on every document change.
 	// Where the face is in a take with no pointer to follow: what the fill rests on and a new zoom
-	// goes to. Looked for once per take, in the background, and kept with it.
-	const facedAssetIdsRef = useRef<Set<string>>(new Set());
+	// goes to. Looked for once per take, in the background, and kept with it. The look is of the
+	// UPRIGHT picture (`rotationOfPicture`), so when the take's picture is turned later the face is
+	// looked for again, in place: written over, never unset (`face !== undefined` is what marks a
+	// camera take), and never set to null over a face the turn carried over. `faceRotationRef` is the rotation each take's face was last looked for (or, for
+	// a take opened with its face, first seen) at.
+	const faceRotationRef = useRef<Map<string, QuarterTurns>>(new Map());
 	useEffect(() => {
 		if (!document) return;
 		const originatingProjectId = document.project.id;
@@ -329,23 +339,39 @@ export function useTimeline() {
 				asset.kind !== "video" ||
 				!asset.originalPath ||
 				!asset.durationSec ||
-				asset.cameraTrack ||
-				asset.face !== undefined ||
-				facedAssetIdsRef.current.has(asset.id)
+				asset.cameraTrack
 			) {
 				continue;
 			}
-			facedAssetIdsRef.current.add(asset.id);
+			const rotation = rotationOfPicture(asset, "main");
+			const lookedAt = faceRotationRef.current.get(asset.id);
+			if (asset.face !== undefined) {
+				// A face already there is taken to be for the rotation the take opened with.
+				if (lookedAt === undefined) faceRotationRef.current.set(asset.id, rotation);
+				if (lookedAt === undefined || lookedAt === rotation) continue;
+			} else if (lookedAt === rotation) {
+				continue;
+			}
+			faceRotationRef.current.set(asset.id, rotation);
 			const { id, originalPath, durationSec } = asset;
+			const hadFace = asset.face !== undefined;
 			void (async () => {
-				if (await recordingHasCursor(originalPath)) return;
-				const face = await window.electronAPI?.findFace?.(originalPath, durationSec);
+				if (!hadFace && (await recordingHasCursor(originalPath))) return;
+				const face = await window.electronAPI?.findFace?.(originalPath, durationSec, rotation);
 				if (face === undefined || (await waitForDocumentSaves()) === "timeout") return;
 				const current = useProjectStore.getState().document;
 				if (current?.project.id !== originatingProjectId) return;
+				const latest = current.assets.find((a) => a.id === id);
+				// Turned again meanwhile: this look is of a picture that is no longer the one shown,
+				// and the effect has already started the look for the new one.
+				if (!latest || rotationOfPicture(latest, "main") !== rotation) return;
+				// A look again after a turn that finds nothing keeps the face the turn carried over
+				// (`withCameraRotation` turns it with the picture): `findFace` answers null for a look
+				// that failed too, and null would wipe a real eye line. Only a first look writes null.
+				if (face === null && latest.face) return;
 				// With its face written the take is a talking head, whose screen zooms the scene drops:
 				// they go to the camera lane in the same write, still framing that picture.
-				const firstFace = current.assets.find((a) => a.id === id)?.face === undefined;
+				const firstFace = latest.face === undefined;
 				const faced: AxcutDocument = {
 					...current,
 					assets: current.assets.map((a) => (a.id === id ? { ...a, face } : a)),
@@ -365,6 +391,9 @@ export function useTimeline() {
 	// Nothing is written when the look could not be made (no helper off macOS): absent stays absent
 	// and a later run can still do it; null is written only when it looked and found no face.
 	const faceTrackTriedRef = useRef<Set<string>>(new Set());
+	// A picture is keyed with its rotation too (`assetId:path:rotation`): the look is of the upright
+	// picture, so a track found for another rotation is a different one, and `setCameraRotation`
+	// clearing the track must not have the old orientation's put back from here.
 	// Every track a look found this session (null included: looked, no face), by project and
 	// picture. An undo restores a whole snapshot, so one taken before a track landed takes the
 	// track away again: it is put back from here, not looked for a second time.
@@ -384,9 +413,17 @@ export function useTimeline() {
 			path: string;
 			durationSec: number;
 			offsetSec: number;
+			/** The picture the look is of, and the turn that makes it upright. */
+			picture: CameraPicture;
+			rotation: QuarterTurns;
 		};
 		const jobs: Job[] = [];
-		const restores = new Map<string, FacePoint[] | null>();
+		// A put-back is of the track for one rotation of one picture: kept with them, so the write can
+		// tell that the picture was turned again while it waited.
+		const restores = new Map<
+			string,
+			{ track: FacePoint[] | null; picture: CameraPicture; rotation: QuarterTurns }
+		>();
 		for (const asset of document.assets) {
 			if (
 				asset.kind !== "video" ||
@@ -396,17 +433,24 @@ export function useTimeline() {
 			) {
 				continue;
 			}
+			const headRotation = rotationOfPicture(asset, "main");
+			const cameraRotation = rotationOfPicture(asset, "camera");
 			const pictureKey = mainTakeIsCamera(asset)
-				? `${asset.id}:head`
+				? `${asset.id}:head:${headRotation}`
 				: asset.cameraTrack?.visible && asset.cameraTrack.sourcePath
-					? `${asset.id}:${asset.cameraTrack.sourcePath}`
+					? `${asset.id}:${asset.cameraTrack.sourcePath}:${cameraRotation}`
 					: null;
 			if (pictureKey && faceTrackFoundRef.current.has(foundKey(pictureKey))) {
-				restores.set(asset.id, faceTrackFoundRef.current.get(foundKey(pictureKey)) ?? null);
+				const head = mainTakeIsCamera(asset);
+				restores.set(asset.id, {
+					track: faceTrackFoundRef.current.get(foundKey(pictureKey)) ?? null,
+					picture: head ? "main" : "camera",
+					rotation: head ? headRotation : cameraRotation,
+				});
 				continue;
 			}
 			if (mainTakeIsCamera(asset)) {
-				const key = `${asset.id}:head`;
+				const key = `${asset.id}:head:${headRotation}`;
 				if (!faceTrackTriedRef.current.has(key)) {
 					jobs.unshift({
 						key,
@@ -414,10 +458,12 @@ export function useTimeline() {
 						path: asset.originalPath,
 						durationSec: asset.durationSec,
 						offsetSec: 0,
+						picture: "main",
+						rotation: headRotation,
 					});
 				}
 			} else if (asset.cameraTrack?.visible && asset.cameraTrack.sourcePath) {
-				const key = `${asset.id}:${asset.cameraTrack.sourcePath}`;
+				const key = `${asset.id}:${asset.cameraTrack.sourcePath}:${cameraRotation}`;
 				if (!faceTrackTriedRef.current.has(key)) {
 					// The compositor seeks the camera file to take time minus this offset, so a
 					// camera file's second t is the take's t plus it.
@@ -428,6 +474,8 @@ export function useTimeline() {
 						path: asset.cameraTrack.sourcePath,
 						durationSec: asset.durationSec + Math.max(0, -offsetSec),
 						offsetSec,
+						picture: "camera",
+						rotation: cameraRotation,
 					});
 				}
 			}
@@ -443,14 +491,22 @@ export function useTimeline() {
 					const current = useProjectStore.getState().document;
 					if (current?.project.id !== originatingProjectId) return;
 					// Only where it is still absent on the latest document: an edit made meanwhile stays.
-					if (!current.assets.some((a) => restores.has(a.id) && a.faceTrack === undefined)) return;
+					// And only where the picture still has the rotation the track was found for: turned
+					// again meanwhile, it is the old orientation's track, which would then never be redone.
+					const due = (a: (typeof current.assets)[number]) => {
+						const restore = restores.get(a.id);
+						return (
+							restore !== undefined &&
+							a.faceTrack === undefined &&
+							rotationOfPicture(a, restore.picture) === restore.rotation
+						);
+					};
+					if (!current.assets.some(due)) return;
 					await useProjectStore.getState().saveDocument(
 						{
 							...current,
 							assets: current.assets.map((a) =>
-								restores.has(a.id) && a.faceTrack === undefined
-									? { ...a, faceTrack: restores.get(a.id) ?? null }
-									: a,
+								due(a) ? { ...a, faceTrack: restores.get(a.id)?.track ?? null } : a,
 							),
 						},
 						{ history: false },
@@ -476,6 +532,7 @@ export function useTimeline() {
 					job.path,
 					job.durationSec,
 					job.offsetSec,
+					job.rotation,
 				);
 				if (track === "busy") {
 					// A take is recording: keep the picture queued and ask again in a while.
@@ -492,6 +549,9 @@ export function useTimeline() {
 				// Patch the latest document, not the one the look began on: an edit made meanwhile stays.
 				const latest = current.assets.find((a) => a.id === job.assetId);
 				if (!latest || latest.faceTrack !== undefined) return;
+				// Turned meanwhile: this track is of the old orientation, and the effect has already
+				// asked for the new one (it stays in the cache above, for an undo back to that rotation).
+				if (rotationOfPicture(latest, job.picture) !== job.rotation) return;
 				await useProjectStore.getState().saveDocument(
 					{
 						...current,
@@ -574,13 +634,27 @@ export function useTimeline() {
 					assets: current.assets.map((a) => {
 						const found = probed[a.id];
 						if (!found) return a;
+						// A probe reads the FILE, and the stored size is the picture as shown: a file
+						// turned before its size was probed (`withCameraRotation`) is stored turned.
 						return {
 							...a,
 							...(found.video
-								? { video: { codec: "unknown", fps: 0, ...a.video, ...found.video } }
+								? {
+										video: {
+											codec: "unknown",
+											fps: 0,
+											...a.video,
+											...turnedSize(found.video, a.video?.rotation ?? 0),
+										},
+									}
 								: {}),
 							...(found.camera && a.cameraTrack
-								? { cameraTrack: { ...a.cameraTrack, ...found.camera } }
+								? {
+										cameraTrack: {
+											...a.cameraTrack,
+											...turnedSize(found.camera, a.cameraTrack.rotation ?? 0),
+										},
+									}
 								: {}),
 						};
 					}),
@@ -788,11 +862,29 @@ export function useTimeline() {
 			const frameAspect = resolveAspectRatioValue(doc, getEditorSettings(doc).aspectRatio);
 			// Low on the frame, where the eye already is on a vertical. In the cutout layout the speaker
 			// stands there, so the keycaps go up over the screen instead, above the speaker's head.
-			const keycapY =
-				options.y ?? (getEditorSettings(doc).webcamLayoutPreset === "cutout-stack" ? 62 : 86);
-			const heightPct = options.heightPct ?? 6.5;
+			// Under a look a portrait frame puts them on the pill's row, inside the safe frame.
+			const look = readProjectLook(doc);
+			const cutoutStack = getEditorSettings(doc).webcamLayoutPreset === "cutout-stack";
+			const heightPct = options.heightPct ?? keycapHeightPct({ aspectValue: frameAspect, look });
+			// The pieces are only needed where a pill could be in the way: a looked portrait frame.
+			const pieces =
+				look && !cutoutStack && lookKindForAspect(frameAspect) === "portrait"
+					? deriveCaptionAndGraphicLayers(
+							doc,
+							getCaptionSettings(doc, frameAspect),
+							getCaptionTranslations(doc),
+						).graphics.pieces
+					: [];
 			let zIndex = doc.annotations.length;
 			const regions = plans.flatMap((plan) => {
+				const keycapY =
+					options.y ??
+					keycapCentreY({
+						aspectValue: frameAspect,
+						look,
+						cutoutStack,
+						busy: pillBusy(pieces, plan.startMs, plan.endMs),
+					});
 				const style = {
 					color: "#ffffff",
 					backgroundColor: DEFAULT_TEXT_PLATE,
@@ -831,6 +923,7 @@ export function useTimeline() {
 							zIndex: ++zIndex,
 							annotationSource: "keycap" as const,
 							annotationGroup: groupId,
+							keycapToken: part.token,
 						};
 						return anchorRegionsWithDerivedMs([picture], doc.timeline.clips, () => createId("ann"));
 					});
@@ -1009,7 +1102,19 @@ export function useTimeline() {
 				document,
 				getEditorSettings(document).aspectRatio,
 			);
-			const ann: AnnotationRegion = { ...draft, ...fitTextBox(draft, frameAspect) };
+			// A project with a look: its title font, colours and plate; the box is fitted after, so it
+			// holds the plate's room. No look: exactly what a new text has always been.
+			const look = readProjectLook(document);
+			let titled: AnnotationRegion = draft;
+			if (look) {
+				const { style, fontFallback } = lookTitleStyle(look);
+				titled = {
+					...draft,
+					style: { ...draft.style, ...style },
+					...(fontFallback ? { fontFallback } : {}),
+				};
+			}
+			const ann: AnnotationRegion = { ...titled, ...fitTextBox(titled, frameAspect) };
 			const created = anchorRegionsWithDerivedMs([ann], document.timeline.clips, () =>
 				createId("ann"),
 			);
@@ -1542,8 +1647,14 @@ export function useTimeline() {
 			if (!start || useProjectStore.getState().projectId !== projectId) return false;
 			const aspect = resolveAspectRatioValue(start, getEditorSettings(start).aspectRatio);
 			let doc = useProjectStore.getState().document ?? start;
+			// What he did on the old words is carried onto the new ones by time, as a transcription
+			// does it; what found no word is counted, and said once the edit has been saved.
+			let notKept = 0;
 			for (const { transcript } of plans) {
-				if (transcript) doc = applyTranscriptionResult(doc, transcript).document;
+				if (!transcript) continue;
+				const landed = applyTranscriptionResult(doc, transcript);
+				doc = landed.document;
+				notKept += notKeptCount(landed);
 			}
 			const trims = plans.flatMap(({ assetId, plan }) =>
 				plan.cuts.map((cut) => ({
@@ -1641,18 +1752,13 @@ export function useTimeline() {
 			};
 			// Their screen zooms would no longer show: the camera lane takes them, in this same save.
 			doc = moveTakesZoomsToCameraLane(doc, firstFaced);
-			// A style the user picked stays. Otherwise an edit like this one wants words that light up.
-			doc = patchCaptionSettings(
-				doc,
-				{
-					enabled: true,
-					...(captionStyleOf(getCaptionSettings(doc, aspect)) === "classic"
-						? captionStylePatch("punch", aspect)
-						: {}),
-				},
-				aspect,
-			);
-			return saveDocument(doc, { history: true });
+			// A style the user picked stays. Otherwise the edit puts the default look on the captions.
+			doc = withDefaultLookForEdit(patchCaptionSettings(doc, { enabled: true }, aspect), aspect);
+			const saved = await saveDocument(doc, { history: true });
+			if (saved && notKept > 0) {
+				toast.warning(toastCountText("editor", "mediaStage.editsNotCarried", notKept));
+			}
+			return saved;
 		},
 		[projectId, saveDocument],
 	);
@@ -1815,6 +1921,21 @@ export function useTimeline() {
 		[saveDocument],
 	);
 
+	// Turn one picture of an asset upright (a camera on its side): its camera file, or the take's own
+	// picture. One document patch, so one Ctrl+Z puts back the rotation, the stored size, the crop
+	// and the face track together (`withCameraRotation`). Resolves false, writing nothing, when
+	// there is nothing to turn: the turn the picture already has, or no such picture.
+	const setCameraRotation = useCallback(
+		async (assetId: string, picture: CameraPicture, rotation: QuarterTurns): Promise<boolean> => {
+			const doc = useProjectStore.getState().document;
+			if (!doc) return false;
+			const next = withCameraRotation(doc, assetId, picture, rotation);
+			if (next === doc) return false;
+			return saveDocument(next, { history: true });
+		},
+		[saveDocument],
+	);
+
 	// Show another attempt at this clip: the one showing goes in its place among the takes.
 	const showClipTake = useCallback(
 		async (
@@ -1882,26 +2003,16 @@ export function useTimeline() {
 				});
 				const doc = useProjectStore.getState().document;
 				if (!doc) return false;
-				const startMs = Math.round(startSec * 1000);
-				const region: AnnotationRegion = {
+				const region = graphicRegion({
 					id: createId("ann"),
-					startMs,
-					endMs: Math.min(startMs + rendered.durationMs, Math.round(endLimitSec * 1000)),
-					type: "image",
-					content: "",
-					space: "frame",
-					position: { x: 0, y: 0 },
-					size: { width: 100, height: 100 },
-					style: DEFAULT_ANNOTATION_STYLE,
+					graphicId: createId("gfx"),
+					template,
+					fields,
+					rendered,
+					startMs: Math.round(startSec * 1000),
+					endLimitMs: Math.round(endLimitSec * 1000),
 					zIndex: doc.annotations.length + 1,
-					graphicData: {
-						graphicId: createId("gfx"),
-						templateId: template.id,
-						name: template.name,
-						fields,
-						...rendered,
-					},
-				};
+				});
 				const created = anchorRegionsWithDerivedMs([region], doc.timeline.clips, () =>
 					createId("ann"),
 				);
@@ -1964,6 +2075,24 @@ export function useTimeline() {
 			}
 		},
 		[rerenderGraphic],
+	);
+
+	// Behind the speaker or in front: every piece of the graphic, one undo step, no new render.
+	const setGraphicBehind = useCallback(
+		async (graphicId: string, behind: boolean) => {
+			const doc = useProjectStore.getState().document;
+			if (!doc) return;
+			const annotations = (doc.annotations as unknown as AnnotationRegion[]).map((region) => {
+				if (region.graphicData?.graphicId !== graphicId) return region;
+				const { behind: _was, ...rest } = region;
+				return behind ? { ...rest, behind: true } : rest;
+			});
+			await saveDocument(
+				{ ...doc, annotations: annotations as unknown as AxcutDocument["annotations"] },
+				{ history: true },
+			);
+		},
+		[saveDocument],
 	);
 
 	// Graphics follow the project's format, and find their frames again on another machine. Cached
@@ -2809,9 +2938,11 @@ export function useTimeline() {
 		updateCameraFullscreenAnimation,
 		updateCameraFullscreenScene,
 		setClipAudioMuted,
+		setCameraRotation,
 		showClipTake,
 		addGraphic,
 		updateGraphicField,
+		setGraphicBehind,
 		refreshGraphics,
 		updateShaderEffectSpan,
 		updateShaderEffect,

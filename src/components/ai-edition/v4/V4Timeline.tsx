@@ -37,6 +37,7 @@ import { ZOOM_DEPTH_SCALES } from "@/components/video-editor/types";
 import { useScopedT } from "@/contexts/I18nContext";
 import { useShortcuts } from "@/contexts/ShortcutsContext";
 import { useAudioPeaks } from "@/hooks/useAudioPeaks";
+import { transcriptionPrompt } from "@/lib/ai-edition/captions/scriptMatch";
 import {
 	AUDIO_LANE_PAD_PX,
 	AUDIO_ROW_GAP_PX,
@@ -46,12 +47,16 @@ import {
 	packAudioTrackRows,
 	slipAudioOffsetMs,
 } from "@/lib/ai-edition/document/audioTracks";
+import { rotationOfPicture } from "@/lib/ai-edition/document/cameraRotation";
 import { createId } from "@/lib/ai-edition/document/ids";
 import { isGeneratedAssetId } from "@/lib/ai-edition/document/insertion";
 import { resolveAspectRatioValue } from "@/lib/ai-edition/document/outputFormat";
 import { clipLabel } from "@/lib/ai-edition/document/script";
+import { VOCABULARY_MAX_CHARS } from "@/lib/ai-edition/document/transcript";
+import { hookTextOf } from "@/lib/ai-edition/hooks/model";
+import { readProjectLook } from "@/lib/ai-edition/looks/read";
 import { setUiProbeScrubbing } from "@/lib/ai-edition/perf/uiFrameProbe";
-import type { AxcutAudioTrack, AxcutClip } from "@/lib/ai-edition/schema";
+import type { AxcutAnnotationRegion, AxcutAudioTrack, AxcutClip } from "@/lib/ai-edition/schema";
 import { audioGainScalar, getClipEditorSettings } from "@/lib/ai-edition/store/editorSettings";
 import { useProjectStore } from "@/lib/ai-edition/store/projectStore";
 import { useTranscriptionStore } from "@/lib/ai-edition/store/transcriptionStore";
@@ -773,12 +778,26 @@ export function V4Timeline({
 	// PROPERTIES are equal and whose spans touch render as ONE pill, however they came to be
 	// adjacent. Different properties never merge (and cannot overlap — they repel on edit).
 	// Trims obey the same rule with an empty property set, so they always merge.
-	const annPills: LanePill[] = coalesceRegionsForRuler(tl.annotationRegions).map((p) => ({
+	// Hooks are annotations on a row of their own (the Hooks track): the same pill kind, so they
+	// select, move and delete as every annotation does.
+	const annPills: LanePill[] = coalesceRegionsForRuler(
+		tl.annotationRegions.filter((region) => !region.hook),
+	).map((p) => ({
 		id: p.ids[0],
 		kind: "annotation",
 		start: p.start,
 		end: p.end,
 		label: p.member.graphicData?.name ?? t("toolbar.newAnnotation"),
+		sourceIds: p.ids,
+	}));
+	const hookPills: LanePill[] = coalesceRegionsForRuler(
+		tl.annotationRegions.filter((region) => region.hook),
+	).map((p) => ({
+		id: p.ids[0],
+		kind: "annotation",
+		start: p.start,
+		end: p.end,
+		label: hookTextOf(p.member as unknown as AxcutAnnotationRegion) || t("toolbar.newAnnotation"),
 		sourceIds: p.ids,
 	}));
 	const speedRuns = coalesceRegionsForRuler(tl.speedRegions);
@@ -1728,6 +1747,7 @@ export function V4Timeline({
 				const analysis = await window.electronAPI.analyseTalkingHead(
 					asset.originalPath,
 					durationSec,
+					rotationOfPicture(asset, "main"),
 				);
 				if (analysis.noSound) continue;
 				if (!analysis.success || !analysis.levelsDb) {
@@ -1752,7 +1772,9 @@ export function V4Timeline({
 				const heard = await window.electronAPI
 					.hearTalkingHead(asset.originalPath, piecesIn(analysis.levelsDb, windows), {
 						language: known && known !== "auto" ? known : undefined,
-						prompt: doc.project.vocabulary,
+						// What every other transcription sends: the vocabulary, the key words of the caption
+						// script and the English words of its script.
+						prompt: transcriptionPrompt(doc, VOCABULARY_MAX_CHARS),
 					})
 					.catch((err: unknown) => {
 						console.warn("[yapping] could not hear the take:", err);
@@ -2300,6 +2322,8 @@ export function V4Timeline({
 								open={keycapsOpen}
 								onOpenChange={setKeycapsOpen}
 								addKeycaps={tl.addKeycaps}
+								aspectValue={resolveAspectRatioValue(projectDocument, settings.aspectRatio)}
+								look={readProjectLook(projectDocument)}
 							/>
 							<span className={styles.tlToolSep} aria-hidden />
 							{tools.map((tool) => (
@@ -2582,6 +2606,13 @@ export function V4Timeline({
 								    strings the pre-v4 timeline used, so the keys stay translated. The key
 								    is the live binding, formatted like the toolbar tooltip's chip, so a
 								    rebind in the shortcuts dialog moves the hint with it (#966). */}
+								{/* The Hooks track: only when the project has a hook (they are made from the
+								    Captions pane). The shell grows by its height (`HOOK_LANE_EXPANSION_PX`). */}
+								{hookPills.length > 0 ? (
+									<div className={styles.tlLane} data-lane="hooks">
+										{renderPills(hookPills, "")}
+									</div>
+								) : null}
 								<div className={styles.tlLane}>
 									{renderPills(
 										annPills,

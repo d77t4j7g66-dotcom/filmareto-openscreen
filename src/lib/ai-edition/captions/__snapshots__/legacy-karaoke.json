@@ -1,0 +1,360 @@
+[
+	{
+		"space": "frame",
+		"verticalAlign": "bottom",
+		"id": "caption-words",
+		"startMs": 0,
+		"endMs": 400,
+		"type": "text",
+		"content": "SO TODAY",
+		"position": {
+			"x": 5,
+			"y": 51
+		},
+		"size": {
+			"width": 90,
+			"height": 25
+		},
+		"style": {
+			"color": "#ffffff",
+			"backgroundColor": "transparent",
+			"fontSize": 60,
+			"fontFamily": "Geologica Black",
+			"fontWeight": "normal",
+			"fontStyle": "normal",
+			"textDecoration": "none",
+			"textAlign": "center",
+			"textAnimation": "word-pop"
+		},
+		"zIndex": 100000,
+		"runs": [
+			{
+				"start": 0,
+				"len": 2,
+				"color": "#ffe100",
+				"popPeak": 1.12,
+				"popHold": 1.02
+			},
+			{
+				"start": 3,
+				"len": 5,
+				"color": "rgba(255, 255, 255, 0.55)"
+			}
+		],
+		"stroke": {
+			"color": "#000000",
+			"em": 0.085
+		},
+		"shadow": {
+			"color": "rgba(0, 0, 0, 0.85)",
+			"blurEm": 0.2,
+			"yEm": 0.05
+		},
+		"fx": {}
+	},
+	{
+		"space": "frame",
+		"verticalAlign": "bottom",
+		"id": "caption-words",
+		"startMs": 400,
+		"endMs": 800,
+		"type": "text",
+		"content": "SO TODAY",
+		"position": {
+			"x": 5,
+			"y": 51
+		},
+		"size": {
+			"width": 90,
+			"height": 25
+		},
+		"style": {
+			"color": "#ffffff",
+			"backgroundColor": "transparent",
+			"fontSize": 60,
+			"fontFamily": "Geologica Black",
+			"fontWeight": "normal",
+			"fontStyle": "normal",
+			"textDecoration": "none",
+			"textAlign": "center",
+			"textAnimation": "none"
+		},
+		"zIndex": 100000,
+		"runs": [
+			{
+				"start": 0,
+				"len": 2,
+				"color": "#ffe100"
+			},
+			{
+				"start": 3,
+				"len": 5,
+				"color": "#ffe100",
+				"popPeak": 1.12,
+				"popHold": 1.02
+			}
+		],
+		"stroke": {
+			"color": "#000000",
+			"em": 0.085
+		},
+		"shadow": {
+			"color": "rgba(0, 0, 0, 0.85)",
+			"blurEm": 0.2,
+			"yEm": 0.05
+		},
+		"fx": {}
+	},
+	{
+		"space": "frame",
+		"verticalAlign": "bottom",
+		"id": "caption-words",
+		"startMs": 800,
+		"endMs": 1200,
+		"type": "text",
+		"content": "WE RECORD\nTHE SCREEN",
+		"position": {
+			"x": 5,
+			"y": 51
+		},
+		"size": {
+			"width": 90,
+			"height": 25
+		},
+		"style": {
+			"color": "#ffffff",
+			"backgroundColor": "transparent",
+			"fontSize": 60,
+			"fontFamily": "Geologica Black",
+			"fontWeight": "normal",
+			"fontStyle": "normal",
+			"textDecoration": "none",
+			"textAlign": "center",
+			"textAnimation": "word-pop"
+		},
+		"zIndex": 100001,
+		"runs": [
+			{
+				"start": 0,
+				"len": 2,
+				"color": "#ffe100",
+				"popPeak": 1.12,
+				"popHold": 1.02
+			},
+			{
+				"start": 3,
+				"len": 6,
+				"color": "rgba(255, 255, 255, 0.55)"
+			},
+			{
+				"start": 10,
+				"len": 3,
+				"color": "rgba(255, 255, 255, 0.55)"
+			},
+			{
+				"start": 14,
+				"len": 6,
+				"color": "rgba(255, 255, 255, 0.55)"
+			}
+		],
+		"stroke": {
+			"color": "#000000",
+			"em": 0.085
+		},
+		"shadow": {
+			"color": "rgba(0, 0, 0, 0.85)",
+			"blurEm": 0.2,
+			"yEm": 0.05
+		},
+		"fx": {}
+	},
+	{
+		"space": "frame",
+		"verticalAlign": "bottom",
+		"id": "caption-words",
+		"startMs": 1200,
+		"endMs": 1600,
+		"type": "text",
+		"content": "WE RECORD\nTHE SCREEN",
+		"position": {
+			"x": 5,
+			"y": 51
+		},
+		"size": {
+			"width": 90,
+			"height": 25
+		},
+		"style": {
+			"color": "#ffffff",
+			"backgroundColor": "transparent",
+			"fontSize": 60,
+			"fontFamily": "Geologica Black",
+			"fontWeight": "normal",
+			"fontStyle": "normal",
+			"textDecoration": "none",
+			"textAlign": "center",
+			"textAnimation": "none"
+		},
+		"zIndex": 100001,
+		"runs": [
+			{
+				"start": 0,
+				"len": 2,
+				"color": "#ffe100"
+			},
+			{
+				"start": 3,
+				"len": 6,
+				"color": "#ffe100",
+				"popPeak": 1.12,
+				"popHold": 1.02
+			},
+			{
+				"start": 10,
+				"len": 3,
+				"color": "rgba(255, 255, 255, 0.55)"
+			},
+			{
+				"start": 14,
+				"len": 6,
+				"color": "rgba(255, 255, 255, 0.55)"
+			}
+		],
+		"stroke": {
+			"color": "#000000",
+			"em": 0.085
+		},
+		"shadow": {
+			"color": "rgba(0, 0, 0, 0.85)",
+			"blurEm": 0.2,
+			"yEm": 0.05
+		},
+		"fx": {}
+	},
+	{
+		"space": "frame",
+		"verticalAlign": "bottom",
+		"id": "caption-words",
+		"startMs": 1600,
+		"endMs": 2000,
+		"type": "text",
+		"content": "WE RECORD\nTHE SCREEN",
+		"position": {
+			"x": 5,
+			"y": 51
+		},
+		"size": {
+			"width": 90,
+			"height": 25
+		},
+		"style": {
+			"color": "#ffffff",
+			"backgroundColor": "transparent",
+			"fontSize": 60,
+			"fontFamily": "Geologica Black",
+			"fontWeight": "normal",
+			"fontStyle": "normal",
+			"textDecoration": "none",
+			"textAlign": "center",
+			"textAnimation": "none"
+		},
+		"zIndex": 100001,
+		"runs": [
+			{
+				"start": 0,
+				"len": 2,
+				"color": "#ffe100"
+			},
+			{
+				"start": 3,
+				"len": 6,
+				"color": "#ffe100"
+			},
+			{
+				"start": 10,
+				"len": 3,
+				"color": "#ffe100",
+				"popPeak": 1.12,
+				"popHold": 1.02
+			},
+			{
+				"start": 14,
+				"len": 6,
+				"color": "rgba(255, 255, 255, 0.55)"
+			}
+		],
+		"stroke": {
+			"color": "#000000",
+			"em": 0.085
+		},
+		"shadow": {
+			"color": "rgba(0, 0, 0, 0.85)",
+			"blurEm": 0.2,
+			"yEm": 0.05
+		},
+		"fx": {}
+	},
+	{
+		"space": "frame",
+		"verticalAlign": "bottom",
+		"id": "caption-words",
+		"startMs": 2000,
+		"endMs": 2400,
+		"type": "text",
+		"content": "WE RECORD\nTHE SCREEN",
+		"position": {
+			"x": 5,
+			"y": 51
+		},
+		"size": {
+			"width": 90,
+			"height": 25
+		},
+		"style": {
+			"color": "#ffffff",
+			"backgroundColor": "transparent",
+			"fontSize": 60,
+			"fontFamily": "Geologica Black",
+			"fontWeight": "normal",
+			"fontStyle": "normal",
+			"textDecoration": "none",
+			"textAlign": "center",
+			"textAnimation": "none"
+		},
+		"zIndex": 100001,
+		"runs": [
+			{
+				"start": 0,
+				"len": 2,
+				"color": "#ffe100"
+			},
+			{
+				"start": 3,
+				"len": 6,
+				"color": "#ffe100"
+			},
+			{
+				"start": 10,
+				"len": 3,
+				"color": "#ffe100"
+			},
+			{
+				"start": 14,
+				"len": 6,
+				"color": "#ffe100",
+				"popPeak": 1.12,
+				"popHold": 1.02
+			}
+		],
+		"stroke": {
+			"color": "#000000",
+			"em": 0.085
+		},
+		"shadow": {
+			"color": "rgba(0, 0, 0, 0.85)",
+			"blurEm": 0.2,
+			"yEm": 0.05
+		},
+		"fx": {}
+	}
+]

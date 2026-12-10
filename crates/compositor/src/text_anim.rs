@@ -58,10 +58,35 @@ fn ease_out_back(v: f32) -> f32 {
 /// courbe à rebours. Une région plus courte que les deux réunies partage son temps entre elles au
 /// prorata : le texte atteint son état plein à la jonction au lieu d'être coupé en pleine entrée.
 /// `pulse` est une emphase, pas une entrée : il n'a pas de sortie.
+///
+/// Les longueurs par défaut : c'est `text_animation_timed` sans longueur à lui. Windows et Linux
+/// l'appellent encore et dessinent donc ces longueurs-là.
 pub fn text_animation_state(
     animation: Option<&str>,
     elapsed_ms: f32,
     region_ms: f32,
+) -> TextAnimationState {
+    text_animation_timed(animation, elapsed_ms, region_ms, None, None)
+}
+
+/// `text_animation_state` avec les deux longueurs que l'appelant peut imposer : celles d'un
+/// sous-titre (8 images à l'entrée, six à la sortie), bien plus courtes que les constantes d'une
+/// annotation. Aucune nouvelle courbe : c'est la même `ease_out_cubic` (`power3.out`) à l'entrée,
+/// rejouée à rebours à la sortie.
+///
+/// - `None` : la constante d'aujourd'hui (`TEXT_ANIMATION_DURATION_MS`, `TEXT_EXIT_DURATION_MS`).
+/// - `Some(0.0)` : ce bout n'a pas de mouvement (le texte est entier dès la première milliseconde,
+///   ou jusqu'à la dernière).
+/// - Une région plus courte que les deux longueurs réunies les raccourcit au prorata, comme avec
+///   les constantes.
+///
+/// `word-pop` et `pulse` n'ont pas de longueurs à eux : ils les ignorent.
+pub fn text_animation_timed(
+    animation: Option<&str>,
+    elapsed_ms: f32,
+    region_ms: f32,
+    enter_ms: Option<f32>,
+    exit_ms: Option<f32>,
 ) -> TextAnimationState {
     let name = animation.unwrap_or("none");
     if name == "none" {
@@ -84,9 +109,13 @@ pub fn text_animation_state(
         // Pas de sortie à qui céder du temps : le pulse garde sa durée pleine, comme avant.
         ramp(elapsed_ms.max(0.0), TEXT_ANIMATION_DURATION_MS)
     } else {
-        let share = (region_ms / (TEXT_ANIMATION_DURATION_MS + TEXT_EXIT_DURATION_MS)).min(1.0);
-        let enter = ramp(elapsed_ms.max(0.0), TEXT_ANIMATION_DURATION_MS * share);
-        let exit = ramp(region_ms - elapsed_ms, TEXT_EXIT_DURATION_MS * share);
+        let enter_len = enter_ms.unwrap_or(TEXT_ANIMATION_DURATION_MS).max(0.0);
+        let exit_len = exit_ms.unwrap_or(TEXT_EXIT_DURATION_MS).max(0.0);
+        let together = enter_len + exit_len;
+        // Deux longueurs nulles : rien à partager, et pas de division par zéro.
+        let share = if together > 0.0 { (region_ms / together).min(1.0) } else { 1.0 };
+        let enter = ramp(elapsed_ms.max(0.0), enter_len * share);
+        let exit = ramp(region_ms - elapsed_ms, exit_len * share);
         // Les deux rampes valent 1 à la jonction : prendre la plus petite suffit à les enchaîner.
         enter.min(exit)
     };
@@ -257,5 +286,129 @@ mod tests {
     #[test]
     fn an_empty_region_does_not_divide_by_zero() {
         assert!(text_animation_state(Some("fade"), 0.0, 0.0).opacity.is_finite());
+    }
+
+    // --- A subtitle's own lengths: the entrance and exit of `fade`, with no new curve. ---
+
+    /// 8 frames at 30 fps, and 75% of that: what a look's `ease` subtitle asks for.
+    const SUBTITLE_IN: f32 = 266.7;
+    const SUBTITLE_OUT: f32 = 200.0;
+
+    fn timed_opacity(at: f32, region: f32, enter: Option<f32>, exit: Option<f32>) -> f32 {
+        text_animation_timed(Some("fade"), at, region, enter, exit).opacity
+    }
+
+    #[test]
+    fn a_timed_fade_never_overshoots() {
+        let mut before = 0.0f32;
+        for ms in 0..=267 {
+            let state = text_animation_timed(
+                Some("fade"),
+                ms as f32,
+                LONG,
+                Some(SUBTITLE_IN),
+                Some(SUBTITLE_OUT),
+            );
+            assert!(
+                (0.0..=1.0).contains(&state.opacity),
+                "at {ms} ms: opacity {} is outside 0..1",
+                state.opacity
+            );
+            assert!(state.opacity >= before, "at {ms} ms: the opacity falls ({before} -> {})", state.opacity);
+            before = state.opacity;
+            // No scale and no move: nothing that could overshoot.
+            assert_eq!(state.scale, 1.0, "at {ms} ms");
+            assert_eq!(state.translate_x, 0.0, "at {ms} ms");
+            assert_eq!(state.translate_y, 0.0, "at {ms} ms");
+        }
+        assert_eq!(timed_opacity(0.0, LONG, Some(SUBTITLE_IN), Some(SUBTITLE_OUT)), 0.0);
+        let at_end = timed_opacity(SUBTITLE_IN, LONG, Some(SUBTITLE_IN), Some(SUBTITLE_OUT));
+        assert!((at_end - 1.0).abs() < 1e-3, "opacity {at_end}");
+    }
+
+    #[test]
+    fn a_timed_fade_leaves_in_three_quarters_of_the_time() {
+        let enter = Some(SUBTITLE_IN);
+        let exit = Some(SUBTITLE_OUT);
+        // 200 / 266.7: the exit takes three quarters of the entrance.
+        assert!((SUBTITLE_OUT / SUBTITLE_IN - 0.75).abs() < 1e-3);
+        let at_start_of_exit = timed_opacity(LONG - SUBTITLE_OUT, LONG, enter, exit);
+        assert!((at_start_of_exit - 1.0).abs() < 1e-3, "opacity {at_start_of_exit}");
+        assert_eq!(timed_opacity(LONG, LONG, enter, exit), 0.0);
+        let mut before = 1.0f32;
+        for ms in (LONG - SUBTITLE_OUT) as i32..=LONG as i32 {
+            let opacity = timed_opacity(ms as f32, LONG, enter, exit);
+            assert!((0.0..=1.0).contains(&opacity), "at {ms} ms: opacity {opacity}");
+            assert!(opacity <= before + 1e-6, "at {ms} ms: the opacity rises ({before} -> {opacity})");
+            before = opacity;
+        }
+    }
+
+    #[test]
+    fn zero_lengths_mean_no_motion_at_that_end() {
+        // No exit: the text is whole to the last millisecond.
+        assert_eq!(timed_opacity(LONG, LONG, Some(SUBTITLE_IN), Some(0.0)), 1.0);
+        assert_eq!(timed_opacity(LONG - 1.0, LONG, Some(SUBTITLE_IN), Some(0.0)), 1.0);
+        // No entrance: it is whole from the first, and still leaves.
+        assert_eq!(timed_opacity(0.0, LONG, Some(0.0), Some(SUBTITLE_OUT)), 1.0);
+        assert_eq!(timed_opacity(LONG, LONG, Some(0.0), Some(SUBTITLE_OUT)), 0.0);
+        // Neither: a hard cut at both ends.
+        for at in [0.0, 1.0, 5000.0, LONG - 1.0, LONG] {
+            assert_eq!(timed_opacity(at, LONG, Some(0.0), Some(0.0)), 1.0, "at {at} ms");
+        }
+        // An empty region too: no division by zero.
+        assert_eq!(timed_opacity(0.0, 0.0, Some(0.0), Some(0.0)), 1.0);
+    }
+
+    #[test]
+    fn a_short_region_shares_its_time() {
+        // Half of the 466.7 ms together: each length comes down to its half.
+        let region = 233.35;
+        let enter = Some(SUBTITLE_IN);
+        let exit = Some(SUBTITLE_OUT);
+        let at_join = timed_opacity(133.35, region, enter, exit);
+        assert!((at_join - 1.0).abs() < 1e-3, "opacity {at_join}");
+        // Halfway in and halfway out the progress is the same: the two ramps are mirrors.
+        let rising = timed_opacity(133.35 * 0.5, region, enter, exit);
+        let falling = timed_opacity(133.35 + 100.0 * 0.5, region, enter, exit);
+        assert!(rising > 0.0 && rising < 1.0, "opacity {rising}");
+        assert!((rising - falling).abs() < 1e-3, "{rising} / {falling}");
+        // It leaves from the join, not before, and does not rise again.
+        assert!(timed_opacity(150.0, region, enter, exit) < 1.0);
+        assert_eq!(timed_opacity(region, region, enter, exit), 0.0);
+    }
+
+    #[test]
+    fn no_lengths_is_the_old_fade() {
+        // The old curve, worked out here by hand: with no lengths the function must not only
+        // match `text_animation_state`, it must stay the old `fade`.
+        let old_fade = |at: f32| {
+            let enter = (at / TEXT_ANIMATION_DURATION_MS).clamp(0.0, 1.0);
+            let exit = ((LONG - at) / TEXT_EXIT_DURATION_MS).clamp(0.0, 1.0);
+            1.0 - (1.0 - enter.min(exit)).powi(3)
+        };
+        for at in [0.0, 100.0, 350.0, 700.0, 5000.0, 9800.0] {
+            let timed = text_animation_timed(Some("fade"), at, LONG, None, None);
+            assert_eq!(timed, text_animation_state(Some("fade"), at, LONG), "at {at} ms");
+            assert!((timed.opacity - old_fade(at)).abs() < 1e-5, "at {at} ms: {}", timed.opacity);
+        }
+        // Only one length given: the other stays today's constant.
+        let only_exit = text_animation_timed(Some("fade"), 350.0, LONG, None, Some(0.0));
+        assert!((only_exit.opacity - old_fade(350.0)).abs() < 1e-5, "{}", only_exit.opacity);
+        // `word-pop` and `pulse` have no lengths of their own.
+        for name in ["word-pop", "pulse"] {
+            for at in [0.0, 70.0, 350.0, 9900.0] {
+                assert_eq!(
+                    text_animation_timed(Some(name), at, LONG, Some(500.0), Some(500.0)),
+                    text_animation_state(Some(name), at, LONG),
+                    "{name} at {at} ms"
+                );
+                assert_eq!(
+                    text_animation_timed(Some(name), at, LONG, Some(0.0), Some(0.0)),
+                    text_animation_state(Some(name), at, LONG),
+                    "{name} at {at} ms"
+                );
+            }
+        }
     }
 }

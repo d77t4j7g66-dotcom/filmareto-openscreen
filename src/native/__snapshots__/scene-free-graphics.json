@@ -1,0 +1,140 @@
+[
+	{
+		"id": 0,
+		"startSec": 1,
+		"endSec": 3,
+		"clipIndex": 0,
+		"kind": "image",
+		"space": "frame",
+		"x": 0.2,
+		"y": 0.2,
+		"w": 0.3,
+		"h": 0.2,
+		"zIndex": 0,
+		"imagePath": "data:image/png;base64,AAAA"
+	},
+	{
+		"id": 1,
+		"startSec": 1,
+		"endSec": 3,
+		"clipIndex": 0,
+		"kind": "pip",
+		"x": 0.2,
+		"y": 0.2,
+		"w": 0.3,
+		"h": 0.2,
+		"zIndex": 1,
+		"pip": {
+			"src": [
+				0.31,
+				0.07,
+				0.6599999999999999,
+				0.3258024691358024
+			],
+			"radiusFrac": 0.06,
+			"borderFrac": 0.004,
+			"borderColor": "#ffffff",
+			"shadow": 0.6,
+			"animation": "pop",
+			"animationMs": 350
+		}
+	},
+	{
+		"id": 2,
+		"startSec": 1,
+		"endSec": 3,
+		"clipIndex": 0,
+		"kind": "figure",
+		"x": 0.2,
+		"y": 0.2,
+		"w": 0.3,
+		"h": 0.2,
+		"zIndex": 2,
+		"figure": {
+			"direction": "right",
+			"color": "#34B27B",
+			"strokeWidth": 4
+		}
+	},
+	{
+		"id": 3,
+		"startSec": 1,
+		"endSec": 3,
+		"clipIndex": 0,
+		"kind": "blur",
+		"x": 0.2,
+		"y": 0.2,
+		"w": 0.3,
+		"h": 0.2,
+		"zIndex": 3,
+		"blur": {
+			"style": "mosaic",
+			"shape": "rectangle",
+			"color": "white",
+			"intensity": 12,
+			"blockSize": 12,
+			"freehandPoints": [
+				{
+					"x": 0.1,
+					"y": 0.3
+				},
+				{
+					"x": 0.25,
+					"y": 0.1
+				},
+				{
+					"x": 0.55,
+					"y": 0.08
+				},
+				{
+					"x": 0.82,
+					"y": 0.2
+				},
+				{
+					"x": 0.9,
+					"y": 0.45
+				},
+				{
+					"x": 0.78,
+					"y": 0.72
+				},
+				{
+					"x": 0.52,
+					"y": 0.9
+				},
+				{
+					"x": 0.22,
+					"y": 0.84
+				},
+				{
+					"x": 0.08,
+					"y": 0.58
+				}
+			]
+		}
+	},
+	{
+		"id": 4,
+		"startSec": 1,
+		"endSec": 3,
+		"clipIndex": 0,
+		"kind": "text",
+		"x": 0.2,
+		"y": 0.2,
+		"w": 0.3,
+		"h": 0.2,
+		"zIndex": 4,
+		"text": {
+			"content": "Hello",
+			"color": "#ffffff",
+			"backgroundColor": "transparent",
+			"fontSizeRel": 0.02962962962962963,
+			"fontFamily": "Inter",
+			"fontWeight": "bold",
+			"fontStyle": "normal",
+			"textDecoration": "none",
+			"textAlign": "center",
+			"animation": null
+		}
+	}
+]

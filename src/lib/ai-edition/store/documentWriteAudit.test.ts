@@ -120,6 +120,15 @@ const DECLARED: WritePath[] = [
 	),
 	// So is letting Claude read the captions: one pass, one undo step.
 	w("src/components/ai-edition/CaptionsPane.tsx", "handleClaudeRead", "save", "gesture"),
+	// Every write of the captions pane goes through ONE queue (`captionEdits`): an edit of the caption
+	// line list (a word fixed, a line cut or joined, words hidden), the script box's text, saved when
+	// its field loses focus, and "Match the script", which spells the transcripts of the timeline from
+	// it. Each is one save, built on the latest document, one Ctrl+Z each. On screen first through
+	// the optimistic write, which records nothing, with `historyBase` on the save for the entry; and
+	// the rollback when the save does not land puts the previous document back around both writers.
+	w("src/components/ai-edition/captions/captionEdits.ts", "run", "save", "gesture"),
+	w("src/components/ai-edition/captions/captionEdits.ts", "run", "set", "automatic"),
+	w("src/components/ai-edition/captions/captionEdits.ts", "run", "state", "unrecorded"),
 
 	// The project's names and terms for Whisper (#1023), saved when the field loses focus.
 	w("src/components/ai-edition/v4/MediaStage.tsx", "MediaStage", "save", "gesture"),
@@ -231,11 +240,9 @@ const DECLARED: WritePath[] = [
 
 	// Caption settings. Every pair is one optimistic `setDocument` (automatic) plus
 	// the save that is the actual edit and names the pre-edit document.
+	w("src/lib/ai-edition/store/useCaptions.ts", "chooseLook", "save", "gesture"),
+	w("src/lib/ai-edition/store/useCaptions.ts", "chooseLook", "set", "automatic"),
 	w("src/lib/ai-edition/store/useCaptions.ts", "commit", "save", "gesture"),
-	w("src/lib/ai-edition/store/useCaptions.ts", "deleteTranslation", "save", "gesture"),
-	w("src/lib/ai-edition/store/useCaptions.ts", "deleteTranslation", "set", "automatic"),
-	w("src/lib/ai-edition/store/useCaptions.ts", "saveTranslation", "save", "gesture"),
-	w("src/lib/ai-edition/store/useCaptions.ts", "saveTranslation", "set", "automatic"),
 	w("src/lib/ai-edition/store/useCaptions.ts", "set", "save", "gesture"),
 	w("src/lib/ai-edition/store/useCaptions.ts", "set", "set", "automatic"),
 	// A slider mid-drag: sixty of these a second, one undo step for the lot, opened
@@ -276,6 +283,10 @@ const DECLARED: WritePath[] = [
 	w("src/lib/ai-edition/store/useTimeline.ts", "useTimeline", "save", "automatic"),
 	w("src/lib/ai-edition/store/useTimeline.ts", "addGraphic", "save", "gesture"),
 	w("src/lib/ai-edition/store/useTimeline.ts", "setClipAudioMuted", "save", "gesture"),
+	w("src/lib/ai-edition/store/useTimeline.ts", "setGraphicBehind", "save", "gesture"),
+	// Turning a camera upright (a camera on its side): the rotation, its size, the crop it
+	// invalidates and the face track, in one write, so one undo step.
+	w("src/lib/ai-edition/store/useTimeline.ts", "setCameraRotation", "save", "gesture"),
 	w("src/lib/ai-edition/store/useTimeline.ts", "showClipTake", "save", "gesture"),
 	w("src/lib/ai-edition/store/useTimeline.ts", "rerenderGraphic", "save", "forwarded"),
 	w("src/lib/ai-edition/store/useTimeline.ts", "updateCameraFullscreenScene", "save", "gesture"),

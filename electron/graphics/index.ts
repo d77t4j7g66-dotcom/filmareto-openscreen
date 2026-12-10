@@ -2,7 +2,9 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { app, BrowserWindow, ipcMain, type NativeImage, shell } from "electron";
+import { app, BrowserWindow, ipcMain, type NativeImage, session, shell } from "electron";
+import { fontFamilyOfFile, templateFolderOf } from "./names";
+import { visibleTemplates } from "./retired";
 
 /**
  * Motion graphics as HyperFrames compositions: HTML rendered offline, here, by seeking the
@@ -129,6 +131,44 @@ function locate(templateId: string): Located {
 	return template;
 }
 
+/** Where the app's font files are: the same places the text measure looks. */
+function fontDir(): string | null {
+	const candidates = [
+		process.env.OPENSCREEN_FONTS_DIR,
+		process.env.VITE_PUBLIC && path.join(process.env.VITE_PUBLIC, "fonts"),
+		process.resourcesPath && path.join(process.resourcesPath, "fonts"),
+		path.join(app.getAppPath(), "public", "fonts"),
+	];
+	return (
+		candidates.find(
+			(dir): dir is string => typeof dir === "string" && dir.length > 0 && existsSync(dir),
+		) ?? null
+	);
+}
+
+/** The app's fonts, by family: what a composition may name without shipping its own file. */
+export function appFontFamilies(): string[] {
+	const dir = fontDir();
+	if (!dir) return [];
+	const families = readdirSync(dir).flatMap((file) => fontFamilyOfFile(file)?.family ?? []);
+	return [...new Set(families)].sort();
+}
+
+function appFontFaces(): string {
+	const dir = fontDir();
+	if (!dir) return "";
+	return readdirSync(dir)
+		.flatMap((file) => {
+			const face = fontFamilyOfFile(file);
+			if (!face) return [];
+			const url = pathToFileURL(path.join(dir, file)).href;
+			return [
+				`@font-face{font-family:"${face.family}";src:url("${url}");font-weight:${face.weight};}`,
+			];
+		})
+		.join("");
+}
+
 /** The composition's page: its own file, with the runtime and the values put in front of it. */
 function pageFor(
 	template: Located,
@@ -139,7 +179,7 @@ function pageFor(
 	const base = `${pathToFileURL(template.dir).href}/`;
 	const runtime = pathToFileURL(path.join(runtimeRoot(), "hyperframe.runtime.iife.js")).href;
 	const values = JSON.stringify(variables).replace(/</g, "\\u003c");
-	const inject = `<base href="${base}"><script>window.__timelines=window.__timelines||{};window.__hfVariables=${values};</script><script src="${runtime}"></script>`;
+	const inject = `<base href="${base}"><style>${appFontFaces()}</style><script>window.__timelines=window.__timelines||{};window.__hfVariables=${values};</script><script src="${runtime}"></script>`;
 	const sized = template.html.replace(
 		"data-fit-format",
 		`data-width="${width}" data-height="${height}"`,
@@ -147,6 +187,18 @@ function pageFor(
 	return /<head[^>]*>/i.test(sized)
 		? sized.replace(/<head[^>]*>/i, (head) => head + inject)
 		: inject + sized;
+}
+
+let networkBlocked = false;
+/** A composition reads its own folder and the app's fonts, nothing on the network: a render must
+ *  come out the same offline, and a template written by an agent must not reach out. */
+function blockNetwork(): void {
+	if (networkBlocked) return;
+	networkBlocked = true;
+	session.fromPartition("graphics").webRequest.onBeforeRequest((details, callback) => {
+		const allowed = /^(file|data|blob|devtools):/i.test(details.url);
+		callback({ cancel: !allowed });
+	});
 }
 
 /**
@@ -164,6 +216,7 @@ async function capture(
 	mkdirSync(dir, { recursive: true });
 	const pageFile = path.join(dir, "page.html");
 	writeFileSync(pageFile, page);
+	blockNetwork();
 	const win = new BrowserWindow({
 		show: false,
 		width,
@@ -342,8 +395,39 @@ function previewGraphic(templateId: string, frameWidth: number, frameHeight: num
 	});
 }
 
+/**
+ * Writes a template into the owner's graphics folder (replacing one of the same name), then
+ * renders it once at `width`×`height` to prove it draws. Its frames come back for a look.
+ */
+async function saveUserTemplate(
+	name: string,
+	html: string,
+	width: number,
+	height: number,
+): Promise<{ templateId: string; path: string; render: GraphicRender; template: GraphicTemplate }> {
+	const folder = templateFolderOf(name);
+	const dir = path.join(userRoot(), folder);
+	mkdirSync(dir, { recursive: true });
+	const file = path.join(dir, "index.html");
+	writeFileSync(file, html);
+	const templateId = `user:${folder}`;
+	const template = locate(templateId);
+	const variables = Object.fromEntries(template.variables.map((v) => [v.id, v.default]));
+	const render = await renderGraphic(templateId, variables, width, height);
+	return { templateId, path: file, render, template: publicTemplate(template) };
+}
+
+/** What the MCP tools use: the same list, renders and folder as the Graphics tab. */
+export const graphicsService = {
+	list: (): GraphicTemplate[] => visibleTemplates(listLocated().map(publicTemplate)),
+	render: renderGraphic,
+	saveTemplate: saveUserTemplate,
+	fonts: appFontFamilies,
+	folder: userRoot,
+};
+
 export function registerGraphics(): void {
-	ipcMain.handle("graphics:list", () => listLocated().map(publicTemplate));
+	ipcMain.handle("graphics:list", () => visibleTemplates(listLocated().map(publicTemplate)));
 	ipcMain.handle(
 		"graphics:render",
 		(

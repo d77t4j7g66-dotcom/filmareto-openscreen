@@ -3,10 +3,12 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
+	asQuarterTurns,
 	createFaceTrackLooks,
 	faceTrackArgs,
 	faceTrackInterval,
 	findFaceTrack,
+	frameAtArgs,
 	helperTimeoutMs,
 	runFfmpegProcess,
 } from "./talkingHead";
@@ -26,6 +28,56 @@ describe("faceTrackArgs", () => {
 		expect(args).toContain("/in.mov");
 		expect(args[args.indexOf("-vf") + 1]).toBe("fps=1/0.5,scale=640:-2");
 		expect(args[args.length - 1]).toBe("/tmp/dir/f_%05d.jpg");
+	});
+});
+
+describe("a rotated camera is looked at upright", () => {
+	const filter = (args: string[]) => args[args.indexOf("-vf") + 1];
+
+	it("faceTrackArgs turns the sampled frame before the scale, and is unchanged for 0", () => {
+		expect(filter(faceTrackArgs("/in.mov", "/d", 0.5, 90))).toBe(
+			"fps=1/0.5,transpose=1,scale=640:-2",
+		);
+		expect(filter(faceTrackArgs("/in.mov", "/d", 0.5, 180))).toBe(
+			"fps=1/0.5,transpose=1,transpose=1,scale=640:-2",
+		);
+		expect(filter(faceTrackArgs("/in.mov", "/d", 0.5, 270))).toBe(
+			"fps=1/0.5,transpose=2,scale=640:-2",
+		);
+		expect(filter(faceTrackArgs("/in.mov", "/d", 0.5, 0))).toBe("fps=1/0.5,scale=640:-2");
+		expect(faceTrackArgs("/in.mov", "/d", 0.5, 0)).toEqual(faceTrackArgs("/in.mov", "/d", 0.5));
+	});
+
+	it("frameAtArgs has no -vf for 0 and the turn for a rotation", () => {
+		const plain = frameAtArgs("/in.mov", 1.5, "/o.png");
+		expect(plain).not.toContain("-vf");
+		expect(frameAtArgs("/in.mov", 1.5, "/o.png", 0)).toEqual(plain);
+		const turned = frameAtArgs("/in.mov", 1.5, "/o.png", 90);
+		expect(filter(turned)).toBe("transpose=1");
+		expect(turned.indexOf("-vf")).toBeGreaterThan(turned.indexOf("-i"));
+		expect(turned[turned.length - 1]).toBe("/o.png");
+	});
+
+	it("asQuarterTurns keeps a quarter turn and drops anything else", () => {
+		expect([90, 180, 270].map(asQuarterTurns)).toEqual([90, 180, 270]);
+		expect([0, 45, "90", null, undefined].map(asQuarterTurns)).toEqual(Array(5).fill(undefined));
+	});
+
+	it("findFaceTrack hands the rotation to ffmpeg", async () => {
+		const h = harness("f_00001.jpg 0.5 0.4 0.2\n");
+		await findFaceTrack("/in.mov", 10, "/helper", { ...h.opts, rotation: 270 });
+		expect(filter(h.calls.ffmpegArgs ?? [])).toBe("fps=1/0.5,transpose=2,scale=640:-2");
+	});
+
+	it("a look passes the rotation on", async () => {
+		const find = vi.fn().mockResolvedValue(null);
+		await createFaceTrackLooks(find).look("/in.mov", 10, "/helper", 0, 90);
+		expect(find).toHaveBeenCalledWith(
+			"/in.mov",
+			10,
+			"/helper",
+			expect.objectContaining({ offsetSec: 0, rotation: 90 }),
+		);
 	});
 });
 

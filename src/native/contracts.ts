@@ -1,3 +1,5 @@
+import type { QuarterTurns } from "../lib/ai-edition/document/cameraRotation";
+import type { Look } from "../lib/ai-edition/looks/model";
 import type { StylePreset, StylePresetAppearance } from "../lib/ai-edition/stylePresets";
 
 export const NATIVE_BRIDGE_CHANNEL = "native-bridge:invoke";
@@ -166,6 +168,14 @@ export interface SegmentationSupportResult {
 	support: SegmentationSupport;
 }
 
+/** What `fontsInstalled` answers: for each name asked about (at most 20 strings), whether the
+ *  compositor can draw that font: a family the app ships, or a font the machine has (macOS asks
+ *  CoreText; Windows and Linux cannot ask, so any other name is `false` there). `true` whenever
+ *  the machine cannot answer. */
+export interface FontsInstalledResult {
+	installed: Record<string, boolean>;
+}
+
 /** A self-describing preview frame returned by `readFrame` (native → renderer): pixels
  *  (`data`, RGBA8, `width * height * 4` bytes) plus their dimensions and a monotonic
  *  generation. The hook keeps `gen` and passes it back as `sinceGen`; an unchanged frame
@@ -225,6 +235,14 @@ export interface CompositorClipInput {
 	 *  (the one the projected zoom regions use, no webcam offset), x/y 0..1 of the whole camera
 	 *  picture. Empty when none is known. Read by `focusMode "face"`. */
 	faceTrack?: Array<[number, number, number]>;
+	/** Clockwise quarter turns that make the camera file's picture upright (a camera on its side),
+	 *  on top of the container's own rotation tag. The decoder turns the frame once, so everything
+	 *  after it sees an upright picture with the sides swapped for 90 and 270. Left out for 0 and
+	 *  in every scene written before it (`#[serde(default)]` natively). */
+	webcamRotation?: QuarterTurns;
+	/** The same for the screen path's file. A take that is itself the camera (a talking head, a
+	 *  camera-only take) is decoded here, so its turn is this one, not `webcamRotation`. */
+	screenRotation?: QuarterTurns;
 }
 
 /** Bilan d'un export natif (mesure enveloppante §10 : frames, durée, fps). */
@@ -467,20 +485,6 @@ export interface AiEditionChatCompactResult {
 	summary: string;
 }
 
-/**
- * Result of a caption translation run. `segments` maps TRANSCRIPT SEGMENT ID →
- * translated text; it is written into the document's caption translation layer,
- * never back onto the transcript. Partial maps are valid — a run that fails
- * halfway still returns what it managed to translate.
- */
-export interface AiEditionCaptionTranslateResult {
-	success: boolean;
-	segments: Record<string, string>;
-	/** Model that produced the translation, for provenance in the UI. */
-	model?: string;
-	error?: string;
-}
-
 /** What Claude read in the captions: see `electron/ai-edition/caption-reader.ts`. */
 export interface AiEditionCaptionReadResult {
 	success: boolean;
@@ -488,6 +492,8 @@ export interface AiEditionCaptionReadResult {
 	emoji: Record<number, string>;
 	fixes: Array<{ at: number; text: string }>;
 	error?: string;
+	/** Claude Code is signed out or its login expired: the pane offers the sign-in. */
+	signedOut?: boolean;
 }
 
 // ---- Style presets domain -------------------------------------------------
@@ -838,15 +844,9 @@ export type NativeBridgeRequest =
 	  }
 	| {
 			domain: "aiEdition";
-			action: "captions.translate";
-			/** `segments` are TRANSCRIPT segments, sent by id so the reply can be
-			 *  re-keyed exactly. Stateless: no projectId, and nothing is written to
-			 *  the document on the main side. */
-			payload: {
-				segments: Array<{ id: string; text: string }>;
-				targetLanguage: string;
-				sourceLanguage?: string;
-			};
+			action: "captions.checkSpelling";
+			/** The words as written, not their flat forms: the Greek dictionary wants the tonos. */
+			payload: { words: string[] };
 			requestId?: string;
 	  }
 	| {
@@ -874,6 +874,13 @@ export type NativeBridgeRequest =
 	| {
 			domain: "compositor";
 			action: "probeSegmentation";
+			requestId?: string;
+	  }
+	| {
+			domain: "compositor";
+			action: "fontsInstalled";
+			/** The font names the Captions pane wants to know about (at most 20 are answered). */
+			payload: { names: string[] };
 			requestId?: string;
 	  }
 	| {
@@ -1050,6 +1057,31 @@ export type NativeBridgeRequest =
 	| {
 			domain: "presets";
 			action: "reveal";
+			payload: { id: string };
+			requestId?: string;
+	  }
+	| {
+			/**
+			 * The owner's own looks: one `looks.json` in the app's data folder
+			 * (`electron/looks/looksStore.ts`). Every answer of the domain is the list of own looks, every
+			 * one read through `readLook`.
+			 */
+			domain: "looks";
+			action: "list";
+			payload?: EmptyPayload;
+			requestId?: string;
+	  }
+	| {
+			/** Adds the look, or replaces the one with its id. Answers the list of own looks. */
+			domain: "looks";
+			action: "save";
+			payload: { look: Look };
+			requestId?: string;
+	  }
+	| {
+			/** An id that is not there changes nothing. Answers the list of own looks. */
+			domain: "looks";
+			action: "delete";
 			payload: { id: string };
 			requestId?: string;
 	  };

@@ -93,9 +93,8 @@ Use the document tools, always with the `projectId`. Read the project first with
 - **Name:** `setProjectInfo` renames the project, if the `title` given to `stopRecording` no longer fits.
 - **Captions, for a narrated take** (`startRecording` with `microphone: true`):
   1. `transcribe` with the `projectId`. Whisper runs on this machine and can take a minute; a take has no transcript before this.
-  2. `setCaptionSettings` with `enabled: true` and a `style`, plus `anchorV`, `insetY` or `maxWordsPerLine` if the callouts need room.
-  3. To caption in another language: `getCaptionTranslationUnits` with the `language`, translate each unit yourself as a whole phrase, store them with `putCaptionTranslation`, then `setCaptionSettings` with that `language`.
-  4. `getCaptions` reads it all back. The export burns the captions in.
+  2. `setCaptionSettings` with `enabled: true` and a `look` (pick an id from `getCaptions` under `choices.looks`; without one the captions keep an old style), plus `anchorV`, `insetY` or `maxWordsPerLine` if the callouts need room.
+  3. `getCaptions` reads it all back. The export burns the captions in.
   A misheard name is fixed with `setWordText` (or `setVocabulary`, then `transcribe` again with the `language`), a flubbed phrase cut with `getTranscriptWords` and `removeWords`.
 - **Undo:** `restoreCheckpoint` with the `checkpointId` takes the project back to the raw take in one step. It also puts back the take's own pointer track, undoing any `setPointerTrack` made since.
 - **Open in the app:** while OpenScreen is running, your edits go through it, so a project the user has open in its editor changes there live and they can undo each edit. If an edit is refused as "open in the OpenScreen editor", the app did not answer: retry once, then ask the user to close the project there or restart OpenScreen.

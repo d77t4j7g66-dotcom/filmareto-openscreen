@@ -6,6 +6,7 @@ import {
 	normalizeProjectEditor,
 	type ProjectEditorState,
 } from "@/components/video-editor/projectPersistence";
+import { rotationOfPicture, turnedSize } from "@/lib/ai-edition/document/cameraRotation";
 import type { Dims } from "@/lib/ai-edition/document/outputFormat";
 import { type AxcutDocument, parseDocumentFile } from "@/lib/ai-edition/schema";
 
@@ -54,8 +55,13 @@ export async function loadDocumentProject(raw: unknown, probe: VideoProbe): Prom
 		editor: normalizeProjectEditor((document.legacyEditor ?? {}) as Partial<ProjectEditorState>),
 		screenVideoPath: primary.originalPath,
 		durationMs: probed ? probed.durationMs : (durationSec ?? 0) * 1000,
+		// The stored size is the picture as shown (a take filmed on its side stores it turned), and a
+		// probe reads the file itself, so a probed size is turned the same way.
 		sourceDims: probed
-			? { width: probed.width, height: probed.height }
+			? turnedSize(
+					{ width: probed.width, height: probed.height },
+					rotationOfPicture(primary, "main"),
+				)
 			: { width: video?.width ?? 0, height: video?.height ?? 0 },
 	};
 }

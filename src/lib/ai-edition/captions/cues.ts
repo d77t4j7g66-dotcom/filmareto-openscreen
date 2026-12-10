@@ -14,7 +14,7 @@
 // through `projectRegionsToSourceTime`, exactly like annotations, so preview and
 // export cannot drift apart.
 
-import type { AnnotationRegion } from "@/components/video-editor/types";
+import type { AnnotationRegion, AnnotationTextAnimation } from "@/components/video-editor/types";
 import {
 	dedupeAdjacentCaptionRepeats,
 	finalizeCaptionSegmentsForPlayback,
@@ -23,15 +23,36 @@ import {
 	splitMergedCaptionsByWordBounds,
 } from "@/lib/captioning/annotationsFromCaptions";
 import type { CaptionSegment } from "@/lib/captioning/transcribe";
+import { hookAside, mergeAside } from "../hooks/model";
+import { PORTRAIT_FRAME } from "../looks/model";
+import { lookKindForAspect } from "../looks/read";
 import type { AxcutDocument, AxcutTranscript } from "../schema";
+import { lanePlacements, type TranscriptPlacement } from "../timeline/aggregated-transcript";
+import { type RemovedRawSpan, removedRawSpans } from "../timeline/programme-time";
 import {
-	lanePlacements,
-	placementRawSec,
-	type TranscriptPlacement,
-} from "../timeline/aggregated-transcript";
-import { removedRawSpans } from "../timeline/programme-time";
+	type BlockWord,
+	type EmphasisBlock,
+	type EmphasisPiece,
+	HOOK_WITHIN_MS,
+	planEmphasis,
+	stayEnd,
+} from "./emphasis/blocks";
+import { drawnEmphasis, emphasisGlue } from "./emphasis/resolve";
 import type { CaptionPlace } from "./faceSafe";
+import { coveredByAside, stepAside } from "./graphics/aside";
+import { deriveSpeechGraphics, type SpeechGraphics } from "./graphics/derive";
+import { upCaptionSettings } from "./graphics/places";
+import { drawnGraphics } from "./graphics/resolve";
 import { getCaptionInsights, insightKey } from "./insights";
+import { emPerLetter } from "./letterWidth";
+import {
+	buildCaptionLines,
+	type CaptionLine,
+	displayWords,
+	type LineWord,
+	shownWordText,
+} from "./lines";
+import { splitScriptBox } from "./scriptMatch";
 import {
 	type CaptionAnchorV,
 	type CaptionFx,
@@ -39,10 +60,14 @@ import {
 	captionBackgroundCss,
 	captionBoxRect,
 	captionShown,
+	captionUsesLineEngine,
 	captionUsesWordTimes,
 	resolveCaptionLane,
 } from "./settings";
+import { sourceSpanToTimelineSpans, wordStartOnSpanMs } from "./spanMapping";
 import { type CaptionTranslations, captionTranslationUnits } from "./translations";
+
+export { sourceSpanToTimelineSpans, wordStartOnSpanMs };
 
 /** One on-screen caption line, in whichever time base the producer documented. */
 export interface CaptionCue {
@@ -51,9 +76,26 @@ export interface CaptionCue {
 	endMs: number;
 	text: string;
 	/** Each word, on the ruler. Only for a look that needs them (`captionUsesWordTimes`). */
-	words?: Array<{ text: string; startMs: number; endMs: number; key?: boolean }>;
+	words?: Array<{
+		text: string;
+		startMs: number;
+		endMs: number;
+		key?: boolean;
+		/** A Key word in line (emphasis): drawn in the emphasis style inside the line. */
+		inline?: true;
+	}>;
+	/** Indexes into the line's shown words (the words of `text`) that are Key words in line.
+	 *  Only on a cue that has one. */
+	inlineAt?: number[];
 	/** The emoji Claude gave this phrase. */
 	emoji?: string;
+	/** The id of the cue this one carries on. A line is one cue for each stretch of the ruler it
+	 *  lands on, so a clip seam in the middle of a line makes two cues with the same text: the
+	 *  second names the first here. Two lines that merely follow each other name nothing. */
+	continuesFrom?: string;
+	/** "Captions up here": the line's first shown word carries the flag, so the line sits at the
+	 *  top of the frame (`captionCuesToTextRegions`). Absent for every project that never set it. */
+	up?: true;
 }
 
 /** Captions draw above every user annotation so a blur or a sticker can't bury
@@ -95,7 +137,96 @@ function textAsPseudoWords(startSec: number, endSec: number, text: string): Capt
 }
 
 /**
- * One asset's caption lines in SOURCE seconds.
+ * One asset's caption lines in SOURCE seconds. A project on the plugin line rules showing the
+ * original language gets the line engine's lines (`engineLines`); every other project, and every
+ * translation, gets the legacy grouping (`legacyLines`).
+ */
+export function captionLinesForAsset(
+	transcript: AxcutTranscript,
+	settings: CaptionSettings,
+	translations: CaptionTranslations,
+	/** Names and fixed phrases the engine must not split across two lines. */
+	phrases: readonly string[] = [],
+): CaptionSegment[] {
+	if (captionUsesLineEngine(settings)) {
+		return engineLines(transcript, settings, phrases).map(({ startSec, endSec, text }) => ({
+			startSec,
+			endSec,
+			text,
+		}));
+	}
+	return legacyLines(transcript, settings, translations);
+}
+
+/**
+ * One asset's caption lines as `CaptionLine`s, in SOURCE seconds: what the line list in the pane
+ * reads. Only the engine path carries the words each line is made of. A project on the legacy
+ * rules, or one showing a translation, gets its legacy lines with `words: []`: those lines are
+ * made of a word stream that no longer matches the transcript word for word, so there are no
+ * words to hand out. (Translation is removed in part 2; this is only meaningful on the engine
+ * path.)
+ */
+export function captionLineObjectsForAsset(
+	transcript: AxcutTranscript,
+	settings: CaptionSettings,
+	phrases: readonly string[] = [],
+): CaptionLine[] {
+	return captionLineObjects(transcript, settings, {}, phrases);
+}
+
+function captionLineObjects(
+	transcript: AxcutTranscript,
+	settings: CaptionSettings,
+	translations: CaptionTranslations,
+	phrases: readonly string[],
+	glue?: ReadonlySet<string>,
+): CaptionLine[] {
+	if (captionUsesLineEngine(settings)) return engineLines(transcript, settings, phrases, glue);
+	return legacyLines(transcript, settings, translations).map((line) => ({ ...line, words: [] }));
+}
+
+/** The words as they are shown and how the engine reads them: see `shownWordText`. */
+export function shownOptionsOf(settings: CaptionSettings) {
+	return { keepPunctuation: settings.keepPunctuation, upperCase: settings.textCase === "upper" };
+}
+
+function engineLines(
+	transcript: AxcutTranscript,
+	settings: CaptionSettings,
+	phrases: readonly string[],
+	glue?: ReadonlySet<string>,
+): CaptionLine[] {
+	const words = engineWords(transcript);
+	// An emphasised range stays on one line: its words (but the last) are joined to the next.
+	if (glue && glue.size > 0) {
+		for (const word of words) if (glue.has(word.wordId)) word.noBreak = true;
+	}
+	return buildCaptionLines(words, {
+		maxWords: settings.maxWordsPerLine,
+		maxChars: settings.maxCharsPerLine,
+		breakAtPunctuation: settings.breakAtPunctuation,
+		...shownOptionsOf(settings),
+		phrases,
+	});
+}
+
+/** The transcript's words as the engine reads them. */
+function engineWords(transcript: AxcutTranscript): LineWord[] {
+	if (transcript.words.length > 0) return displayWords(transcript.words);
+	// A transcript with segments but no words at all (hand-authored / imported) still deserves
+	// captions, as it always did: each segment's text spread across its span. These words are not
+	// in the transcript, so their ids are made up: `"<segmentId>:<index>"`. A caller that wants to
+	// find a transcript word by `wordId` (the line list) must expect a miss for them.
+	return transcript.segments.flatMap((segment) =>
+		textAsPseudoWords(segment.startSec, segment.endSec, segment.text).map((word, i) => ({
+			wordId: `${segment.id}:${i}`,
+			...word,
+		})),
+	);
+}
+
+/**
+ * The legacy grouping of one asset's caption lines in SOURCE seconds.
  *
  * Both languages go through the SAME final step — a stream of timed single words
  * fed to `groupTimedCaptionWordsIntoLines`. That is the whole point: line layout
@@ -111,7 +242,7 @@ function textAsPseudoWords(startSec: number, endSec: number, text: string): Capt
  * transcript stores one segment per word, so translating per segment would have
  * translated word by word.
  */
-export function captionLinesForAsset(
+function legacyLines(
 	transcript: AxcutTranscript,
 	settings: CaptionSettings,
 	translations: CaptionTranslations,
@@ -197,37 +328,66 @@ function translatedWordStream(
 }
 
 /**
- * Map a source-time span onto the ruler through the clips that play it.
- *
- * The inverse of `virtualSpanToSourceSpans` (region-ventilation): a line whose
- * source range is split across two clips — or played twice by a duplicated clip —
- * yields one timeline span per covering clip, so the caption appears wherever
- * its audio actually plays and nowhere else. A span no clip plays yields [].
+ * The names and fixed phrases the captions must not split across two lines: the key words of the
+ * script box. (Its script part and the teleprompter's scenes are what he says, not names.)
  */
-export function sourceSpanToTimelineSpans(
-	assetId: string,
-	startSec: number,
-	endSec: number,
-	/** Clips, or a voiceover lane's placements — this reads only `assetId`, the source
-	 *  window and the ruler head, which both providers carry (issue #560). `AxcutClip`
-	 *  stays structurally assignable, so every existing caller is unaffected. */
-	clips: TranscriptPlacement[],
-): Array<{ startSec: number; endSec: number }> {
-	const out: Array<{ startSec: number; endSec: number }> = [];
-	for (const clip of clips) {
-		if (clip.assetId !== assetId) continue;
-		const clipSourceEnd = clip.sourceEndSec ?? Number.POSITIVE_INFINITY;
-		const s = Math.max(startSec, clip.sourceStartSec);
-		const e = Math.min(endSec, clipSourceEnd);
-		if (e <= s) continue;
-		// Through `placementRawSec`, never the subtraction it used to write here: a clip
-		// carrying an added word plays its media in pieces, and the seconds after the
-		// insertion sit further along the ruler than their distance from the clip's start.
-		// Writing the short version here is what put every caption after an insertion early.
-		out.push({ startSec: placementRawSec(clip, s), endSec: placementRawSec(clip, e) });
+export function captionPhrases(document: AxcutDocument): string[] {
+	return splitScriptBox(document.project.captionScript ?? "").keywords;
+}
+
+/**
+ * The lane the captions are read from, laid on the ruler, and what the film no longer contains.
+ * The cues and the line list both start here, so they cannot disagree about where a line plays.
+ *
+ * Does not look at `settings.enabled`: the caller decides whether a layer that is off matters.
+ */
+export function captionLanePlacements(
+	document: AxcutDocument,
+	settings: CaptionSettings,
+): { placements: TranscriptPlacement[]; removed: RemovedRawSpan[] } {
+	// What the film no longer contains is CLIPS-derived on both lanes, deliberately: a cut
+	// is authored on the film, and a take laid over it is silent through it without its own
+	// span saying so. Asking the placements instead would measure the cut against the take.
+	const removed = removedRawSpans(document.timeline.clips, document.timeline.trimRanges);
+	// The lane the captions are read FROM — resolved, so a stored "voiceover" whose last
+	// pill has been deleted falls back here rather than exporting nothing (issue #560).
+	const placements = lanePlacements(
+		resolveCaptionLane(document, settings),
+		document.timeline.clips,
+		// `?? []` because the key is additive: a document written before it — or hand-built,
+		// never through the schema — simply has none.
+		document.audioTracks ?? [],
+		removed,
+	);
+	return { placements, removed };
+}
+
+/**
+ * Each asset the placements draw on, with its caption lines in SOURCE seconds. A transcript is
+ * only projected once per asset even when several clips draw from it (line grouping is the
+ * expensive part, clipping is cheap); an asset with no transcript has no entry.
+ */
+export function captionLinesByAsset(
+	document: AxcutDocument,
+	settings: CaptionSettings,
+	translations: CaptionTranslations,
+	placements: readonly TranscriptPlacement[],
+	phrases: readonly string[],
+): Map<string, CaptionLine[]> {
+	const transcripts = new Map(document.transcripts.map((t) => [t.assetId, t]));
+	const linesByAsset = new Map<string, CaptionLine[]>();
+	const drawn = drawnEmphasis(document);
+	for (const assetId of new Set(placements.map((c) => c.assetId))) {
+		const transcript = transcripts.get(assetId);
+		if (!transcript) continue;
+		const entries = drawn.get(assetId);
+		const glue = entries ? emphasisGlue(entries, transcript) : undefined;
+		linesByAsset.set(
+			assetId,
+			captionLineObjects(transcript, settings, translations, phrases, glue),
+		);
 	}
-	// Onto the ruler the viewer actually sees. Expanding BOTH ends does the whole job:
-	return out;
+	return linesByAsset;
 }
 
 /**
@@ -241,52 +401,123 @@ export function deriveCaptionCues(
 	settings: CaptionSettings,
 	translations: CaptionTranslations,
 ): CaptionCue[] {
-	if (!document || !settings.enabled) return [];
-	// The lane the captions are read FROM — resolved, so a stored "voiceover" whose last
-	// pill has been deleted falls back here rather than exporting nothing (issue #560).
-	const placements = lanePlacements(
-		resolveCaptionLane(document, settings),
-		document.timeline.clips,
-		// `?? []` because the key is additive: a document written before it — or hand-built,
-		// never through the schema — simply has none.
-		document.audioTracks ?? [],
-		removedRawSpans(document.timeline.clips, document.timeline.trimRanges),
-	);
-	if (placements.length === 0) return [];
+	return deriveCaptionLayers(document, settings, translations).cues;
+}
+
+/**
+ * The caption cues, and the emphasis lockups the subtitle steps aside for, both on the ruler. With
+ * no look or no drawn entry this is the cues it always was and no pieces.
+ */
+export function deriveCaptionLayers(
+	document: AxcutDocument | null | undefined,
+	settings: CaptionSettings,
+	translations: CaptionTranslations,
+): { cues: CaptionCue[]; pieces: EmphasisPiece[] } {
+	const { cues, pieces } = deriveCaptionAndGraphicLayers(document, settings, translations);
+	return { cues, pieces };
+}
+
+/**
+ * What {@link deriveCaptionLayers} derives, and the speech graphics of the same lines, derived once.
+ * The subtitle steps aside for a Title, a Lower third and a Follow card BEFORE the emphasis is
+ * planned, so a graphic that takes the subtitle's place wins over an emphasis on the same words
+ * (that entry is covered, not dropped without a trace). With the captions layer off the cues and
+ * the lockups are empty and the graphics are still here: they play on their own.
+ */
+export function deriveCaptionAndGraphicLayers(
+	document: AxcutDocument | null | undefined,
+	settings: CaptionSettings,
+	translations: CaptionTranslations,
+): { cues: CaptionCue[]; pieces: EmphasisPiece[]; graphics: SpeechGraphics } {
+	const noGraphics: SpeechGraphics = { blocks: [], pieces: [], aside: new Map() };
+	if (!document) return { cues: [], pieces: [], graphics: noGraphics };
+	// A project with the captions off and no graphic has nothing to derive: no lane, no lines.
+	if (!settings.enabled && drawnGraphics(document).size === 0) {
+		return { cues: [], pieces: [], graphics: noGraphics };
+	}
+	const { placements } = captionLanePlacements(document, settings);
+	if (placements.length === 0) return { cues: [], pieces: [], graphics: noGraphics };
 
 	const transcripts = new Map(document.transcripts.map((t) => [t.assetId, t]));
-	// What the film no longer contains is CLIPS-derived on both lanes, deliberately: a cut
-	// is authored on the film, and a take laid over it is silent through it without its own
-	// span saying so. Asking the placements instead would measure the cut against the take.
-	// A transcript is only projected once per asset even when several clips draw
-	// from it (line grouping is the expensive part, clipping is cheap).
-	const linesByAsset = new Map<string, CaptionSegment[]>();
 	const cues: CaptionCue[] = [];
 	let n = 0;
 	const needsWords = captionUsesWordTimes(settings);
 	// Claude read the words as they were spoken: a translation has other words, in another order.
 	const insights = settings.language === null ? getCaptionInsights(document) : {};
 
-	for (const assetId of new Set(placements.map((c) => c.assetId))) {
-		const transcript = transcripts.get(assetId);
-		if (!transcript) continue;
-		linesByAsset.set(assetId, captionLinesForAsset(transcript, settings, translations));
+	const phrases = captionPhrases(document);
+	const engine = captionUsesLineEngine(settings);
+	const shownOptions = shownOptionsOf(settings);
+	const shown = (word: LineWord) => shownWordText(word.text, shownOptions);
+	const fullLines = captionLinesByAsset(document, settings, translations, placements, phrases);
+	const graphics = deriveSpeechGraphics(document, settings, { placements, lines: fullLines });
+	if (!settings.enabled) return { cues: [], pieces: [], graphics };
+	// The subtitle steps aside for a hook as it does for a Title graphic.
+	const aside = mergeAside(graphics.aside, hookAside(document));
+	const steppedLines = new Map<string, CaptionLine[]>();
+	for (const [assetId, lines] of fullLines) {
+		steppedLines.set(assetId, stepAside(lines, aside.get(assetId) ?? [], shown));
 	}
+	const drawn = engine ? drawnEmphasis(document) : new Map();
+	const planned =
+		drawn.size > 0
+			? planEmphasis({
+					lines: steppedLines,
+					drawn,
+					shown,
+					covered: coveredByAside(fullLines, drawn, aside),
+				})
+			: null;
+	const linesByAsset = planned ? planned.lines : steppedLines;
 
 	for (const [assetId, lines] of linesByAsset) {
 		const transcript = transcripts.get(assetId);
 		const needsTimes = needsWords || settings.emoji;
 		const stream =
-			needsTimes && transcript ? captionWordStream(transcript, settings, translations) : [];
+			needsTimes && transcript && !engine
+				? captionWordStream(transcript, settings, translations)
+				: [];
 		const read = insights[assetId];
 		for (const line of lines) {
 			const text = line.text.trim();
 			if (!text) continue;
-			const timed = needsTimes ? timedWordsOfLine(line, stream) : [];
+			// The engine's lines know their own words, each timed on its own and shown the way the
+			// line's text shows it, so the words joined by a space are the text. A word with nothing to
+			// show (a mark alone) is not on screen, so it is not one of the cue's words either.
+			const timed: CaptionSegment[] = !needsTimes
+				? []
+				: engine
+					? line.words
+							.map((word) => ({
+								startSec: word.startSec,
+								endSec: word.endSec,
+								text: shownWordText(word.text, shownOptions),
+							}))
+							.filter((word) => word.text !== "")
+					: timedWordsOfLine(line, stream);
+			// A Key word in line: its index among the line's shown words.
+			const marks = planned?.inline.get(assetId);
+			const inlineAt: number[] = [];
+			const inlineStarts = new Set<number>();
+			if (marks && engine) {
+				let shownIndex = 0;
+				for (const word of line.words) {
+					if (shownWordText(word.text, shownOptions) === "") continue;
+					if (marks.has(word.wordId)) {
+						inlineAt.push(shownIndex);
+						inlineStarts.add(word.startSec);
+					}
+					shownIndex++;
+				}
+			}
 			const keys = new Set(read?.keys ?? []);
 			const emoji = settings.emoji
 				? timed.map((word) => read?.emoji[insightKey(word.startSec)]).find(Boolean)
 				: undefined;
+			// The line is up when its first SHOWN word says so: the whole line moves, and a line that
+			// starts before the stretch stays down.
+			const up = engine && line.words.find((word) => shown(word) !== "")?.up === true;
+			let continuesFrom: string | undefined;
 			for (const span of sourceSpanToTimelineSpans(
 				assetId,
 				line.startSec,
@@ -309,18 +540,24 @@ export function deriveCaptionCues(
 									startMs: Math.round(onThisSpan.startSec * 1000),
 									endMs: Math.round(onThisSpan.endSec * 1000),
 									...(keys.has(insightKey(word.startSec)) ? { key: true } : {}),
+									...(inlineStarts.has(word.startSec) ? { inline: true as const } : {}),
 								},
 							]
 						: [];
 				});
+				const id = `caption-${n++}`;
 				cues.push({
-					id: `caption-${n++}`,
+					id,
 					startMs,
 					endMs,
 					text,
 					...(needsWords ? { words } : {}),
+					...(inlineAt.length > 0 ? { inlineAt } : {}),
 					...(emoji ? { emoji } : {}),
+					...(continuesFrom ? { continuesFrom } : {}),
+					...(up ? { up: true as const } : {}),
 				});
+				continuesFrom = id;
 			}
 		}
 	}
@@ -339,7 +576,78 @@ export function deriveCaptionCues(
 		if (prev.endMs > cur.startMs) prev.endMs = Math.max(prev.startMs + 1, cur.startMs);
 		else if (cur.startMs - prev.endMs < CAPTION_BREATH_MS) prev.endMs = cur.startMs;
 	}
-	return cues;
+	return {
+		cues,
+		pieces: planned ? emphasisPieces(planned.blocks, placements, cues) : [],
+		graphics,
+	};
+}
+
+/** True when the second starts where the first ended (the ruler's rounding allows a millisecond). */
+const abuts = (endMs: number, startMs: number) => Math.abs(startMs - endMs) <= 1;
+
+/**
+ * Each block on the ruler, like a cue: one piece for each stretch of the ruler it lands on. The
+ * last piece of a block stays up by `stayEnd`, never over the next cue or piece.
+ */
+function emphasisPieces(
+	blocks: readonly EmphasisBlock[],
+	placements: TranscriptPlacement[],
+	cues: readonly CaptionCue[],
+): EmphasisPiece[] {
+	const pieces: EmphasisPiece[] = [];
+	for (const block of blocks) {
+		const spans = sourceSpanToTimelineSpans(
+			block.assetId,
+			block.startSec,
+			block.endSec,
+			placements,
+		).sort((a, b) => a.startSec - b.startSec);
+		const mine: EmphasisPiece[] = [];
+		for (const [index, span] of spans.entries()) {
+			const startMs = Math.round(span.startSec * 1000);
+			const endMs = Math.max(Math.round(span.endSec * 1000), startMs + 1);
+			const startOf = (word: BlockWord | undefined): number =>
+				word ? wordStartOnSpanMs(block.assetId, word, span, placements) : startMs;
+			const bigStartMs = startOf(block.core[0]);
+			mine.push({
+				block,
+				index,
+				startMs,
+				endMs,
+				aboveStartMs: startMs,
+				bigStartMs,
+				belowStartMs: block.after[0] ? startOf(block.after[0]) : bigStartMs,
+				entrance: true,
+				exit: true,
+			});
+		}
+		for (let i = 1; i < mine.length; i++) {
+			if (abuts(mine[i - 1].endMs, mine[i].startMs)) {
+				mine[i - 1].exit = false;
+				mine[i].entrance = false;
+			}
+		}
+		pieces.push(...mine);
+	}
+	pieces.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+	if (pieces.length === 0) return pieces;
+	const firstStart = pieces[0].startMs;
+	for (const piece of pieces) {
+		const stays = !pieces.some((other) => other.block === piece.block && other.index > piece.index);
+		if (!stays) continue;
+		let nextStartMs = Number.POSITIVE_INFINITY;
+		for (const cue of cues)
+			if (cue.startMs >= piece.endMs) nextStartMs = Math.min(nextStartMs, cue.startMs);
+		for (const other of pieces) {
+			if (other !== piece && other.startMs >= piece.endMs) {
+				nextStartMs = Math.min(nextStartMs, other.startMs);
+			}
+		}
+		const hook = piece.startMs === firstStart && piece.startMs < HOOK_WITHIN_MS;
+		piece.endMs = stayEnd(piece.startMs, piece.endMs, nextStartMs, hook);
+	}
+	return pieces;
 }
 
 /** The cue playing at `timeMs`, or null. Ties go to the one that started later,
@@ -369,13 +677,74 @@ export type CaptionTextRegion = AnnotationRegion & {
 	 *  here rather than on `AnnotationTextStyle` for the same reason as `space`: an
 	 *  annotation must keep rendering centred, and widening the shared style would put
 	 *  the key in every stored annotation's payload. */
-	verticalAlign: CaptionAnchorV;
+	verticalAlign: CaptionAnchorV | "center";
+	/** Draws the text as a difference of what is behind it (an Invert lockup). */
+	blend?: "difference";
 	/** What a part of the text does differently: the word being said, the accent word. */
 	runs?: CaptionTextRun[];
 	stroke?: { color: string; em: number };
 	shadow?: { color: string; blurEm: number; yEm: number };
 	fx?: CaptionFx;
+	/** The shipped family to draw when `style.fontFamily` is a font that is not installed. Only a
+	 *  caption of a look carries it, so an old project's payload keeps the keys it has. */
+	fontFallback?: string;
+	/** How long the region takes to come in, and to go out, in milliseconds, when it fades
+	 *  (`style.textAnimation: "fade"`). `0` is no motion at that end; absent is the compositor's
+	 *  own length. Only a caption of an eased look carries them, so an old project's payload
+	 *  keeps the keys it has. */
+	animationMs?: number;
+	animationOutMs?: number;
 };
+
+/** How long a region takes to come in and to go out, in milliseconds; `0` is no motion. */
+interface RegionEase {
+	inMs: number;
+	outMs: number;
+}
+
+/**
+ * What an eased look asks of one region: the entrance if it has one, the exit if it has one. A
+ * region with neither, and a look that cuts (or a project with no look), has no ease.
+ */
+function easeOf(
+	motion: CaptionSettings["motion"],
+	entrance: boolean,
+	exit: boolean,
+): RegionEase | null {
+	if (motion?.kind !== "ease") return null;
+	const ease = { inMs: entrance ? motion.enterMs : 0, outMs: exit ? motion.exitMs : 0 };
+	return ease.inMs > 0 || ease.outMs > 0 ? ease : null;
+}
+
+/**
+ * The animation a caption region draws.
+ *
+ * A project with a look (`settings.motion`) gets the look's motion and nothing else: the
+ * compositor's `fade`, which is `power3.out` in and the same curve played back out, over the
+ * look's lengths (`easeKeys`), or no animation at all. It never gets `word-pop`, which overshoots.
+ * A project with no look keeps what it always had: `word-pop` on a cue's first region when its pop
+ * is on (`popping`), otherwise none.
+ */
+function textAnimationOf(
+	settings: CaptionSettings,
+	popping: boolean,
+	ease: RegionEase | null,
+): AnnotationTextAnimation {
+	if (settings.motion) {
+		if (!ease) return "none";
+		return (settings.motion.entrance ?? "fade") as AnnotationTextAnimation;
+	}
+	// Not one of the stored animations: captions are never stored, and only the compositor reads
+	// this name.
+	return (popping ? "word-pop" : "none") as "none";
+}
+
+/** The two length keys of a region that has an ease, and nothing for one that has none. */
+function easeKeys(
+	ease: RegionEase | null,
+): Pick<CaptionTextRegion, "animationMs" | "animationOutMs"> {
+	return ease ? { animationMs: ease.inMs, animationOutMs: ease.outMs } : {};
+}
 
 /** A part of the text, in UTF-16 units as JS counts them. */
 export interface CaptionTextRun {
@@ -384,6 +753,8 @@ export interface CaptionTextRun {
 	color?: string;
 	pill?: string;
 	fontFamily?: string;
+	/** The shipped family to draw when `fontFamily` is not installed (a Key word in line). */
+	fontFallback?: string;
 	sizeMul?: number;
 	italic?: boolean;
 	glow?: string;
@@ -398,28 +769,6 @@ export interface CaptionTextRun {
 
 /** The longest big word that fits at full size. */
 const ACCENT_FITS_LETTERS = 11;
-
-/** How wide a letter is, in font sizes. Only where a line breaks and when a long word shrinks. */
-const LETTER_WIDTH: Record<string, number> = {
-	"Open Sans Condensed": 0.44,
-	"Open Sans Condensed ExtraBold": 0.46,
-	"Geologica Black": 0.66,
-	"LT Superior Black": 0.68,
-	Oi: 0.86,
-	"Syne ExtraBold": 0.72,
-	"LT Remark Black Italic": 0.56,
-	"LT Remark Italic": 0.46,
-	"Pixeloid Sans": 0.72,
-};
-
-/**
- * How wide a letter of this look is, in font sizes. A cautious guess: the rasterizer does the real
- * measuring, this only decides where a line breaks and when a long word comes down in size.
- */
-function emPerLetter(settings: CaptionSettings): number {
-	const letter = (LETTER_WIDTH[settings.fontFamily] ?? 0.58) + (settings.fx?.trackingEm ?? 0);
-	return settings.textCase === "upper" ? letter * 1.12 : letter;
-}
 
 /** The break that leaves two lines closest in length, and not after a little word. */
 function evenBreak(shown: string[]): number {
@@ -488,6 +837,75 @@ export function layOutCaptionWords(
 	return { content, ranges, emphasized };
 }
 
+/** What the caption's size and its wrapping are measured against, in `fontSize` units. */
+interface CaptionMeasure {
+	settings: CaptionSettings;
+	/** The caption column's width, at a 1080-high frame. */
+	columnWidth: number;
+	letterWidth: number;
+	/** The Key words in line of the cue: a marked word counts for its letters times its size. */
+	marked: CaptionTextRun[];
+	shrink: number;
+}
+
+/** The font size a cue is drawn at: a long word comes down in size instead of breaking in two. */
+function captionSizeFor(args: CaptionMeasure & { text: string }): number {
+	const { settings, columnWidth, letterWidth, text, marked, shrink } = args;
+	// Two even lines fit as lines: a title that wrapped to a third would climb up the chin.
+	const parts = settings.twoLines ? text.split("\n") : text.split(/\s+/);
+	let cursor = 0;
+	const spans = parts.map((part) => {
+		const start = part === "" ? cursor : text.indexOf(part, cursor);
+		cursor = start + part.length + 1;
+		return { start, len: part.length };
+	});
+	const lettersOf = (span: { start: number; len: number }) =>
+		span.len +
+		marked.reduce(
+			(extra, run) =>
+				run.start >= span.start && run.start < span.start + span.len
+					? extra + run.len * ((run.sizeMul ?? 1) - 1)
+					: extra,
+			0,
+		);
+	const longest = Math.max(1, ...spans.map(lettersOf));
+	return Math.min(settings.fontSize, columnWidth / (longest * letterWidth)) * shrink;
+}
+
+/** The drawn block's height, % of the frame: a line per break, plus what its letters wrap to. */
+function captionBlockPct(
+	args: CaptionMeasure & { content: string; accent: CaptionTextRun[] },
+): number {
+	const { columnWidth, letterWidth, content, accent } = args;
+	let at = 0;
+	let total = 0;
+	for (const line of content.split("\n")) {
+		const big = accent.find((run) => run.start >= at && run.start < at + line.length);
+		const size = captionSizeFor({ ...args, text: content }) * (big?.sizeMul ?? 1);
+		const across = Math.max(1, Math.ceil((line.length * letterWidth * size) / columnWidth));
+		total += across * size * 1.22;
+		at += line.length + 1;
+	}
+	return (total / 1080) * 100;
+}
+
+/**
+ * The block height of a two-line cue at the settings' size, % of the frame: what a subtitle that
+ * hangs from the top (or is lifted up) takes, whatever its words. Speech graphics sit under it.
+ */
+export function twoLineBlockPct(settings: CaptionSettings, aspectValue: number): number {
+	const rect = captionBoxRect(settings, aspectValue);
+	return captionBlockPct({
+		settings,
+		columnWidth: (rect.width / 100) * aspectValue * 1080,
+		letterWidth: emPerLetter(settings),
+		content: "x\nx",
+		accent: [],
+		marked: [],
+		shrink: 1,
+	});
+}
+
 /**
  * Cues as text annotation regions, so the export renderer draws captions through
  * the exact same text path as annotations (wrapping, background plate,
@@ -508,34 +926,46 @@ export function captionCuesToTextRegions(
 	const usualRect = captionBoxRect(settings, aspectValue);
 	let rect = usualRect;
 	let shrink = 1;
+	// The bottom edge of the 9:16 safe frame, % of the frame's height, for a caption of a look that
+	// sits on the bottom. A project with no look, a landscape frame and a caption pinned to the top
+	// have none (null): their emoji is drawn where it always was.
+	const safeBottomPct =
+		settings.safe && settings.anchorV === "bottom" && lookKindForAspect(aspectValue) === "portrait"
+			? (PORTRAIT_FRAME.safe.y[1] / PORTRAIT_FRAME.height) * 100
+			: null;
 	// In the same units as `fontSize`: pixels at a 1080-high frame.
 	const columnWidth = (rect.width / 100) * aspectValue * 1080;
 	const letterWidth = emPerLetter(settings);
+	// The Key words in line of the cue being placed: a marked word counts for its letters times how
+	// much bigger it is drawn, so the line's shrink keeps it inside the column.
+	let marked: CaptionTextRun[] = [];
 	// A long word comes down in size instead of breaking in two.
-	const sizeFor = (text: string) => {
-		// Two even lines fit as lines: a title that wrapped to a third would climb up the chin.
-		const parts = settings.twoLines ? text.split("\n") : text.split(/\s+/);
-		const longest = Math.max(1, ...parts.map((part) => part.length));
-		return Math.min(settings.fontSize, columnWidth / (longest * letterWidth)) * shrink;
-	};
+	const sizeFor = (text: string) =>
+		captionSizeFor({ settings, columnWidth, letterWidth, text, marked, shrink });
 	/** The drawn block's height, % of the frame: a line per break, plus what its letters wrap to. */
-	const blockPct = (content: string, accent: CaptionTextRun[]) => {
-		let at = 0;
-		let total = 0;
-		for (const line of content.split("\n")) {
-			const big = accent.find((run) => run.start >= at && run.start < at + line.length);
-			const size = sizeFor(content) * (big?.sizeMul ?? 1);
-			const across = Math.max(1, Math.ceil((line.length * letterWidth * size) / columnWidth));
-			total += across * size * 1.22;
-			at += line.length + 1;
-		}
-		return (total / 1080) * 100;
-	};
-	const placeFor = (cue: CaptionCue, content: string, accent: CaptionTextRun[]) => {
+	const blockPct = (content: string, accent: CaptionTextRun[]) =>
+		captionBlockPct({ settings, columnWidth, letterWidth, content, accent, marked, shrink });
+	const placeFor = (
+		cue: CaptionCue,
+		content: string,
+		accent: CaptionTextRun[],
+		inline: CaptionTextRun[] = [],
+	) => {
+		marked = inline;
 		shrink = 1;
 		rect = usualRect;
+		// "Captions up here": at the top, at the up inset. No face guard: nothing is above the top.
+		if (cue.up) {
+			rect = captionBoxRect(upCaptionSettings(settings, aspectValue), aspectValue);
+			return;
+		}
 		if (!guard) return;
-		const place = guard(cue.startMs, cue.endMs, settings.insetY, blockPct(content, accent));
+		const place = guard(
+			cue.startMs,
+			cue.endMs,
+			settings.insetY,
+			blockPct(content, [...accent, ...inline]),
+		);
 		shrink = place.scale;
 		if (place.insetY !== settings.insetY) {
 			rect = captionBoxRect({ ...settings, insetY: place.insetY }, aspectValue);
@@ -560,6 +990,7 @@ export function captionCuesToTextRegions(
 		zIndex: number,
 		enter: boolean,
 		runs: CaptionTextRun[] = [],
+		ease: RegionEase | null = null,
 	): CaptionTextRegion => ({
 		space: "frame" as const,
 		// The edge the compositor pins the drawn block to inside `size`. Without it the
@@ -585,13 +1016,13 @@ export function captionCuesToTextRegions(
 			// pinned to the column, and the rasterizers' plate maths already snaps the
 			// plate onto that edge (`text_linux.rs` `plate_x`, and its two mirrors).
 			textAlign: settings.anchorH,
-			// Not one of the stored animations: captions are never stored, and only the compositor
-			// reads this name.
-			textAnimation: (settings.pop && enter ? "word-pop" : "none") as "none",
+			textAnimation: textAnimationOf(settings, settings.pop && enter, ease),
 		},
 		zIndex,
 		...(runs.length > 0 ? { runs } : {}),
 		...effects,
+		...(settings.fontFallback ? { fontFallback: settings.fontFallback } : {}),
+		...easeKeys(ease),
 	});
 
 	/** The word being said, and what the others do around it. */
@@ -623,15 +1054,67 @@ export function captionCuesToTextRegions(
 			];
 		});
 	const follows = captionFollowsWords(settings);
+	/** One run for a Key word in line: the emphasis colour in the look's inline face. */
+	const inlineRun = (range: { start: number; len: number }): CaptionTextRun => {
+		const { color, inline } = settings.accent as NonNullable<CaptionSettings["accent"]>;
+		return {
+			...range,
+			color,
+			fontFamily: inline.fontFamily,
+			sizeMul: inline.sizeMul,
+			...(inline.fontFallback ? { fontFallback: inline.fontFallback } : {}),
+		};
+	};
 	return cues.flatMap((cue, index) => {
 		const zIndex = CAPTION_Z_INDEX_BASE + index;
 		const words = cue.words ?? [];
-		const withEmoji = (regions: CaptionTextRegion[]): CaptionTextRegion[] =>
-			cue.emoji ? [...regions, emojiRegion(cue, settings, rect, zIndex)] : regions;
+		// An eased look takes a caption out soft only where it leaves into silence: when the next
+		// cue starts after this one ends (the cues are sorted, `deriveCaptionCues`). A cue that is
+		// followed at once by another cuts into it, because an exit between continuous lines would
+		// blink: the line would fade down, and the next would start from nothing. Giving every
+		// cue an exit is the one thing this rule is there to avoid.
+		const next = cues[index + 1];
+		const intoSilence = !next || next.startMs > cue.endMs;
+		// The same goes for the way in. The second cue of a line that a clip seam cut in two starts
+		// where the first ends and is the same line on the screen: it has no entrance of its own,
+		// or the line, whole at the seam, would fade in again. Two different lines that follow each
+		// other each come in.
+		const before = cues[index - 1];
+		const carriesOn =
+			cue.continuesFrom !== undefined &&
+			before?.id === cue.continuesFrom &&
+			before.endMs >= cue.startMs;
+		// A cue drawn as one region, and the emoji under any cue, come in and (into silence) go out.
+		const cueEase = easeOf(settings.motion, !carriesOn, intoSilence);
+		// The emoji sits under the block, so where the block is low (a Position near the bottom, a
+		// face that brought it down to the floor) its box would end below the safe frame. It is
+		// left out then: moving it would need the height of the block, which placement never knows.
+		const withEmoji = (regions: CaptionTextRegion[]): CaptionTextRegion[] => {
+			if (!cue.emoji) return regions;
+			const emoji = emojiRegion(cue, settings, rect, zIndex, cueEase);
+			const past =
+				safeBottomPct !== null && emoji.position.y + emoji.size.height > safeBottomPct + 1e-6;
+			return past ? regions : [...regions, emoji];
+		};
 		if (words.length === 0 || !captionUsesWordTimes(settings)) {
-			placeFor(cue, captionShown(cue.text, settings), []);
+			const shownText = captionShown(cue.text, settings);
+			// A Key word in line: where the marked words sit in the text (`inlineAt` indexes its words).
+			const inlineRuns: CaptionTextRun[] = [];
+			if (settings.accent && cue.inlineAt) {
+				const starts: number[] = [];
+				let at = 0;
+				for (const word of shownText.split(" ")) {
+					starts.push(at);
+					at += word.length + 1;
+				}
+				const lens = shownText.split(" ").map((word) => word.length);
+				for (const i of cue.inlineAt) {
+					if (i < starts.length) inlineRuns.push(inlineRun({ start: starts[i], len: lens[i] }));
+				}
+			}
+			placeFor(cue, shownText, [], inlineRuns);
 			return withEmoji([
-				region(cue.id, cue.startMs, cue.endMs, captionShown(cue.text, settings), zIndex, true),
+				region(cue.id, cue.startMs, cue.endMs, shownText, zIndex, true, inlineRuns, cueEase),
 			]);
 		}
 		const keyWord = words.findIndex((word) => word.key);
@@ -663,20 +1146,38 @@ export function captionCuesToTextRegions(
 									glow: settings.emphasisColor,
 								},
 					];
-		placeFor(cue, content, accent);
+		// A Key word in line, after every other run: the word keeps its accent while those after it dim.
+		const inlineRuns: CaptionTextRun[] = settings.accent
+			? words.flatMap((word, i) => (word.inline ? [inlineRun(ranges[i])] : []))
+			: [];
+		placeFor(cue, content, accent, inlineRuns);
 		// The word Claude says matters keeps the look's colour for the whole phrase.
 		const keyLit: CaptionTextRun[] =
 			keyWord >= 0 && settings.emphasis === "none" && settings.activeWordColor
 				? [{ ...ranges[keyWord], color: settings.activeWordColor }]
 				: [];
 		if (!follows) {
-			return withEmoji([region(cue.id, cue.startMs, cue.endMs, content, zIndex, true, accent)]);
+			return withEmoji([
+				region(
+					cue.id,
+					cue.startMs,
+					cue.endMs,
+					content,
+					zIndex,
+					true,
+					[...accent, ...inlineRuns],
+					cueEase,
+				),
+			]);
 		}
-		// One region per word said: the same text, with the next word lit.
+		// One region per word said: the same text, with the next word lit. The cue comes in on its
+		// first region and goes out on its last; the words between change the lit word and nothing
+		// else, so a fade there would flicker the whole line.
 		return withEmoji(
 			words.map((_, i) => {
+				const last = i === words.length - 1;
 				const startMs = i === 0 ? cue.startMs : words[i].startMs;
-				const nextMs = i === words.length - 1 ? cue.endMs : words[i + 1].startMs;
+				const nextMs = last ? cue.endMs : words[i + 1].startMs;
 				return region(
 					WORD_CAPTION_ID,
 					startMs,
@@ -684,7 +1185,8 @@ export function captionCuesToTextRegions(
 					content,
 					zIndex,
 					i === 0,
-					[...accent, ...keyLit, ...moment(ranges, i)],
+					[...accent, ...keyLit, ...moment(ranges, i), ...inlineRuns],
+					easeOf(settings.motion, i === 0 && !carriesOn, last && intoSilence),
 				);
 			}),
 		);
@@ -697,6 +1199,8 @@ function emojiRegion(
 	settings: CaptionSettings,
 	rect: ReturnType<typeof captionBoxRect>,
 	zIndex: number,
+	/** What the look asks of the cue as a whole, which is what the emoji (shown for all of it) gets. */
+	ease: RegionEase | null,
 ): CaptionTextRegion {
 	const height = (settings.fontSize * 1.8 * 100) / 1080;
 	const below = rect.y + rect.height;
@@ -719,8 +1223,10 @@ function emojiRegion(
 			fontStyle: "normal",
 			textDecoration: "none",
 			textAlign: "center",
-			textAnimation: "word-pop" as "none",
+			// The emoji pops as it always did, for a project with no look.
+			textAnimation: textAnimationOf(settings, true, ease),
 		},
 		zIndex: zIndex + 1,
+		...easeKeys(ease),
 	};
 }

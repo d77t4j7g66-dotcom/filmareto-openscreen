@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } fr
 
 import { planChunks } from "./chunking";
 import { _resetSttManagerForTests, getSttManager, SttManager, shutdownStt } from "./index";
+import type { WhisperSize } from "./modelManager";
 import type { SttStatusEvent, SttTranscribeResponse } from "./transcriptionContract";
 
 // We swap the long-lived modules for fakes so the manager's `init()` and
@@ -24,6 +25,16 @@ const fakeWhisperServer = {
 const netFetch = vi.hoisted(() => vi.fn(async () => new Response("model")));
 vi.mock("electron", () => ({ app: { getPath: () => "/tmp" }, net: { fetch: netFetch } }));
 
+// The app preference the shared manager reads; nothing here touches a settings file.
+const appSettings = vi.hoisted(() => ({ transcriptionModel: "small" as "small" | "medium" }));
+vi.mock("../app-settings", () => ({
+	AppSettingsStore: class {
+		getSnapshot() {
+			return { transcriptionModel: appSettings.transcriptionModel };
+		}
+	},
+}));
+
 vi.mock("./whisperServer", () => {
 	class FakeWhisperServerManager {
 		start = fakeWhisperServer.start;
@@ -40,8 +51,9 @@ vi.mock("./modelManager", () => ({
 	ensureAligner: vi.fn(async ({ language }: { language: string }) => `/fake/${language}.gguf`),
 	cachedAligner: vi.fn(async () => null),
 	alignerPath: vi.fn((base: string, language: string): string | null => `${base}/${language}.gguf`),
-	modelPaths: (base: string) => ({
-		whisper: `${base}/whisper-ggml/ggml-small-q8_0.bin`,
+	modelPaths: (base: string, size: "small" | "medium" = "small") => ({
+		whisper: `${base}/whisper-ggml/${size === "medium" ? "ggml-medium-q5_0.bin" : "ggml-small-q8_0.bin"}`,
+		"silero-vad": `${base}/whisper-ggml/ggml-silero-v6.2.0.bin`,
 	}),
 }));
 
@@ -71,6 +83,7 @@ describe("SttManager", () => {
 			detectedLanguage: "en",
 			backend: "whispercpp-cpu",
 		});
+		appSettings.transcriptionModel = "small";
 		_resetSttManagerForTests();
 		// The manager narrates every chunk (backend + timing) through `console.*`,
 		// which is what puts those lines in the main-process ring buffer. Capture
@@ -496,6 +509,376 @@ describe("SttManager", () => {
 		expect(fetcher).toBeDefined();
 		await fetcher?.(new URL("https://huggingface.co/model.bin"), { method: "GET" });
 		expect(netFetch).toHaveBeenCalledWith("https://huggingface.co/model.bin", { method: "GET" });
+	});
+
+	// Which Whisper file the server holds is decided when a transcription STARTS, from the app
+	// preference, never at app start and never in the middle of a run.
+	describe("model choice", () => {
+		const SAMPLES = new Float32Array(16_000);
+		const MODELS = "/tmp/fake-stt-models";
+		const small = "ggml-small-q8_0.bin";
+		const medium = "ggml-medium-q5_0.bin";
+		const LARGER_FAILED =
+			'Could not load the larger model. Turn off "Larger model" in the captions settings to use the standard one.';
+
+		/** A manager whose preference is read from `chosen.size`, as the main process reads it. */
+		function managerWith(chosen: { size: WhisperSize }) {
+			const readModelSize = vi.fn(() => chosen.size);
+			const manager = new SttManager({ readModelSize });
+			return { manager, readModelSize };
+		}
+		/** The whisper file each start of the server was given, by name. */
+		const started = () =>
+			fakeWhisperServer.start.mock.calls.map(([opts]) => String(opts.modelPath).split("/").pop());
+		async function ensured() {
+			const { ensureModels } = await import("./modelManager");
+			const mocked = vi.mocked(ensureModels);
+			return mocked.mock.calls.map(([opts]) => opts.size);
+		}
+
+		beforeEach(async () => {
+			const { ensureModels } = await import("./modelManager");
+			vi.mocked(ensureModels).mockClear();
+		});
+
+		it("asks for the medium file under medium, and the small one after switching back", async () => {
+			const chosen = { size: "medium" as WhisperSize };
+			const { manager, readModelSize } = managerWith(chosen);
+			await manager.init({ modelsBaseDir: MODELS });
+
+			await manager.transcribe({ samples: SAMPLES, language: "el" });
+			expect(await ensured()).toEqual(["medium"]);
+			expect(started()).toEqual([medium]);
+			expect(fakeWhisperServer.start.mock.calls[0][0].modelPath).toBe(
+				`${MODELS}/whisper-ggml/${medium}`,
+			);
+			expect(fakeWhisperServer.stop).not.toHaveBeenCalled();
+
+			// Switching alone does nothing: no download, no restart, until a transcription starts.
+			chosen.size = "small";
+			expect(await ensured()).toEqual(["medium"]);
+			expect(started()).toEqual([medium]);
+			expect(fakeWhisperServer.stop).not.toHaveBeenCalled();
+
+			await manager.transcribe({ samples: SAMPLES, language: "el" });
+			expect(await ensured()).toEqual(["medium", "small"]);
+			expect(started()).toEqual([medium, small]);
+			// One server: the medium one is stopped before the small one is started.
+			expect(fakeWhisperServer.stop).toHaveBeenCalledOnce();
+			expect(fakeWhisperServer.stop.mock.invocationCallOrder[0]).toBeLessThan(
+				fakeWhisperServer.start.mock.invocationCallOrder[1],
+			);
+			// The preference was read when each transcription started, not once.
+			expect(readModelSize.mock.calls.length).toBeGreaterThanOrEqual(3);
+		});
+
+		it("keeps the server it has while the preference does not change", async () => {
+			const { manager } = managerWith({ size: "medium" });
+			await manager.transcribe({ samples: SAMPLES });
+			await manager.transcribe({ samples: SAMPLES });
+			await manager.transcribe({ samples: SAMPLES });
+
+			expect(started()).toEqual([medium]);
+			expect(fakeWhisperServer.stop).not.toHaveBeenCalled();
+			expect(fakeWhisperServer.transcribe).toHaveBeenCalledTimes(3);
+		});
+
+		it("uses the model the preference holds when it starts, for a manager made before the change", async () => {
+			const chosen = { size: "small" as WhisperSize };
+			const { manager } = managerWith(chosen);
+			// Made and idle while the user turns the larger model on.
+			chosen.size = "medium";
+			await manager.transcribe({ samples: SAMPLES });
+			expect(started()).toEqual([medium]);
+		});
+
+		it("reads the stored app preference for the shared manager", async () => {
+			appSettings.transcriptionModel = "medium";
+			await getSttManager().transcribe({ samples: SAMPLES });
+			expect(started()).toEqual([medium]);
+
+			appSettings.transcriptionModel = "small";
+			await getSttManager().transcribe({ samples: SAMPLES });
+			expect(started().at(-1)).toBe(small);
+		});
+
+		it("does not swap the model under a transcription that is running", async () => {
+			const chosen = { size: "small" as WhisperSize };
+			const { manager } = managerWith(chosen);
+			let finishFirst: () => void = () => undefined;
+			fakeWhisperServer.transcribe.mockImplementationOnce(
+				() =>
+					new Promise((resolve) => {
+						finishFirst = () =>
+							resolve({
+								segments: [],
+								wordSegments: [],
+								detectedLanguage: "el",
+								backend: "whispercpp-cpu" as const,
+							});
+					}),
+			);
+			const first = manager.transcribe({ samples: SAMPLES });
+			await vi.waitFor(() => expect(fakeWhisperServer.transcribe).toHaveBeenCalledOnce());
+
+			// The user turns the larger model on and starts another transcription.
+			chosen.size = "medium";
+			const second = manager.transcribe({ samples: SAMPLES });
+			// Its file is in place (the mocked download has answered), and a turn of the event loop
+			// later everything it can do without the server has been done: it is waiting for the
+			// running transcription, not racing it.
+			await vi.waitFor(async () => expect(await ensured()).toContain("medium"));
+			await new Promise((resolve) => setImmediate(resolve));
+			expect(fakeWhisperServer.stop).not.toHaveBeenCalled();
+			expect(started()).toEqual([small]);
+			expect(fakeWhisperServer.transcribe).toHaveBeenCalledOnce();
+
+			finishFirst();
+			await first;
+			await second;
+			expect(fakeWhisperServer.stop).toHaveBeenCalledOnce();
+			expect(started()).toEqual([small, medium]);
+			expect(fakeWhisperServer.transcribe).toHaveBeenCalledTimes(2);
+		});
+
+		it("loads the model again for the next transcription after a swap that failed", async () => {
+			const chosen = { size: "small" as WhisperSize };
+			const { manager } = managerWith(chosen);
+			await manager.transcribe({ samples: SAMPLES });
+
+			chosen.size = "medium";
+			fakeWhisperServer.start.mockRejectedValueOnce(new Error("out of memory"));
+			// Says what to do, in the words of the screen it is about.
+			await expect(manager.transcribe({ samples: SAMPLES })).rejects.toThrow(LARGER_FAILED);
+
+			// The old server was stopped for it: the next try, under either size, starts one.
+			await manager.transcribe({ samples: SAMPLES });
+			expect(started()).toEqual([small, medium, medium]);
+		});
+
+		it("keeps the engine's own message when the standard model fails to start", async () => {
+			const { manager } = managerWith({ size: "small" });
+			fakeWhisperServer.start.mockRejectedValueOnce(new Error("out of memory"));
+			await expect(manager.transcribe({ samples: SAMPLES })).rejects.toThrow("out of memory");
+		});
+
+		describe("while the larger model has to come in", () => {
+			const aborted = { name: "AbortError" };
+
+			/** A download that waits for `release()` and ends when its signal aborts, like the real one. */
+			async function gatedDownload() {
+				const { ensureModels } = await import("./modelManager");
+				let release: () => void = () => undefined;
+				let fail: (error: Error) => void = () => undefined;
+				let signal: AbortSignal | undefined;
+				let called = false;
+				vi.mocked(ensureModels).mockImplementationOnce(
+					(opts) =>
+						new Promise<void>((resolve, reject) => {
+							called = true;
+							signal = opts.signal;
+							release = resolve;
+							fail = reject;
+							opts.signal?.addEventListener("abort", () => reject(opts.signal?.reason), {
+								once: true,
+							});
+						}),
+				);
+				return {
+					release: () => release(),
+					fail: (error: Error) => fail(error),
+					signal: () => signal,
+					started: () => vi.waitFor(() => expect(called).toBe(true)),
+				};
+			}
+			/** Whether `work` finished within a moment: a transcription that is blocked never does. */
+			const finishesSoon = (work: Promise<unknown>) =>
+				Promise.race([
+					work.then(
+						() => "finished",
+						() => "failed",
+					),
+					new Promise((resolve) => setTimeout(() => resolve("blocked"), 300)),
+				]);
+
+			it("lets a transcription for the loaded model run, however long the download takes", async () => {
+				const chosen = { size: "small" as WhisperSize };
+				const { manager } = managerWith(chosen);
+				await manager.transcribe({ samples: SAMPLES });
+
+				// A medium download that never answers.
+				const download = await gatedDownload();
+				chosen.size = "medium";
+				const larger = manager.transcribe({ samples: SAMPLES });
+				await download.started();
+
+				chosen.size = "small";
+				expect(await finishesSoon(manager.transcribe({ samples: SAMPLES }))).toBe("finished");
+				expect(fakeWhisperServer.stop).not.toHaveBeenCalled();
+				expect(started()).toEqual([small]);
+
+				manager.cancel();
+				await expect(larger).rejects.toMatchObject(aborted);
+			});
+
+			it("stops a transcription that is cancelled during the download, and aborts the download", async () => {
+				const { manager } = managerWith({ size: "medium" });
+				const download = await gatedDownload();
+				const larger = manager.transcribe({ samples: SAMPLES });
+				await download.started();
+
+				manager.cancel();
+
+				await expect(larger).rejects.toMatchObject(aborted);
+				expect(download.signal()?.aborted).toBe(true);
+				expect(started()).toEqual([]);
+				expect(fakeWhisperServer.transcribe).not.toHaveBeenCalled();
+			});
+
+			it("stops a transcription that is cancelled while it waits for the running one", async () => {
+				const chosen = { size: "small" as WhisperSize };
+				const { manager } = managerWith(chosen);
+				let finishFirst: () => void = () => undefined;
+				fakeWhisperServer.transcribe.mockImplementationOnce(
+					() =>
+						new Promise((resolve) => {
+							finishFirst = () =>
+								resolve({
+									segments: [],
+									wordSegments: [],
+									detectedLanguage: "el",
+									backend: "whispercpp-cpu" as const,
+								});
+						}),
+				);
+				const first = manager.transcribe({ samples: SAMPLES });
+				await vi.waitFor(() => expect(fakeWhisperServer.transcribe).toHaveBeenCalledOnce());
+				chosen.size = "medium";
+				const second = manager.transcribe({ samples: SAMPLES });
+				await vi.waitFor(async () => expect(await ensured()).toContain("medium"));
+				await new Promise((resolve) => setImmediate(resolve));
+
+				// The file is in, the swap waits for the first run; the user cancels.
+				manager.cancel();
+				finishFirst();
+
+				await expect(first).rejects.toMatchObject(aborted);
+				await expect(second).rejects.toMatchObject(aborted);
+				// It never ran, whatever the swap did meanwhile.
+				expect(fakeWhisperServer.transcribe).toHaveBeenCalledOnce();
+			});
+
+			it("does not fail a transcription that starts after the Cancel with the download it aborted", async () => {
+				const { manager } = managerWith({ size: "medium" });
+				const download = await gatedDownload();
+				const cancelled = manager.transcribe({ samples: SAMPLES });
+				await download.started();
+				manager.cancel();
+
+				// Starts before the aborted download has finished unwinding.
+				const fresh = manager.transcribe({ samples: SAMPLES });
+				await expect(cancelled).rejects.toMatchObject(aborted);
+				await expect(fresh).resolves.toBeDefined();
+
+				const { ensureModels } = await import("./modelManager");
+				const calls = vi.mocked(ensureModels).mock.calls;
+				expect(calls.map(([opts]) => opts.size)).toEqual(["medium", "medium"]);
+				expect(calls[0][0].signal?.aborted).toBe(true);
+				expect(calls[1][0].signal?.aborted).toBe(false);
+				expect(started()).toEqual([medium]);
+			});
+
+			it("aborts the download when the app quits", async () => {
+				const { manager } = managerWith({ size: "medium" });
+				const download = await gatedDownload();
+				const larger = manager.transcribe({ samples: SAMPLES });
+				await download.started();
+
+				await manager.shutdown();
+
+				await expect(larger).rejects.toMatchObject(aborted);
+				expect(download.signal()?.aborted).toBe(true);
+			});
+
+			it("downloads once for transcriptions that start together, and shares the result", async () => {
+				const { manager } = managerWith({ size: "medium" });
+				const download = await gatedDownload();
+				const first = manager.transcribe({ samples: SAMPLES });
+				const second = manager.transcribe({ samples: SAMPLES });
+				await download.started();
+				download.release();
+				await Promise.all([first, second]);
+
+				expect(await ensured()).toEqual(["medium"]);
+				expect(started()).toEqual([medium]);
+				expect(fakeWhisperServer.stop).not.toHaveBeenCalled();
+			});
+
+			it("fails every transcription waiting for a download that fails, and keeps the standard server", async () => {
+				const chosen = { size: "small" as WhisperSize };
+				const { manager } = managerWith(chosen);
+				await manager.transcribe({ samples: SAMPLES });
+
+				const download = await gatedDownload();
+				chosen.size = "medium";
+				const first = manager.transcribe({ samples: SAMPLES });
+				const second = manager.transcribe({ samples: SAMPLES });
+				await download.started();
+				download.fail(new Error("network unreachable"));
+				await expect(first).rejects.toThrow(LARGER_FAILED);
+				await expect(second).rejects.toThrow(LARGER_FAILED);
+				expect(await ensured()).toEqual(["small", "medium"]);
+
+				// The standard server was never touched, and keeps serving.
+				chosen.size = "small";
+				await manager.transcribe({ samples: SAMPLES });
+				expect(fakeWhisperServer.stop).not.toHaveBeenCalled();
+				expect(started()).toEqual([small]);
+
+				// The failure is not cached: the next try downloads again, and gets there.
+				chosen.size = "medium";
+				await manager.transcribe({ samples: SAMPLES });
+				expect(await ensured()).toEqual(["small", "medium", "medium"]);
+				expect(started()).toEqual([small, medium]);
+				expect(fakeWhisperServer.stop).toHaveBeenCalledOnce();
+			});
+
+			it("does not hand a transcription for another size the failure of the swap it waited behind", async () => {
+				const chosen = { size: "small" as WhisperSize };
+				const { manager } = managerWith(chosen);
+				let finishFirst: () => void = () => undefined;
+				fakeWhisperServer.transcribe.mockImplementationOnce(
+					() =>
+						new Promise((resolve) => {
+							finishFirst = () =>
+								resolve({
+									segments: [],
+									wordSegments: [],
+									detectedLanguage: "el",
+									backend: "whispercpp-cpu" as const,
+								});
+						}),
+				);
+				const first = manager.transcribe({ samples: SAMPLES });
+				await vi.waitFor(() => expect(fakeWhisperServer.transcribe).toHaveBeenCalledOnce());
+
+				// The larger model's file is in and its swap waits for the first run; a standard-model
+				// transcription arrives meanwhile and queues behind the swap.
+				chosen.size = "medium";
+				const larger = manager.transcribe({ samples: SAMPLES });
+				await vi.waitFor(async () => expect(await ensured()).toContain("medium"));
+				await new Promise((resolve) => setImmediate(resolve));
+				chosen.size = "small";
+				const standard = manager.transcribe({ samples: SAMPLES });
+				fakeWhisperServer.start.mockRejectedValueOnce(new Error("out of memory"));
+				finishFirst();
+
+				await first;
+				await expect(larger).rejects.toThrow(LARGER_FAILED);
+				await expect(standard).resolves.toBeDefined();
+				expect(started().at(-1)).toBe(small);
+			});
+		});
 	});
 
 	describe("word aligner", () => {

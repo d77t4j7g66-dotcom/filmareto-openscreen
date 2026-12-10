@@ -11,6 +11,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { useScopedT } from "@/contexts/I18nContext";
 import { prepareClickSound } from "@/lib/ai-edition/clickSound";
+import { clipRotations } from "@/lib/ai-edition/document/cameraRotation";
 import {
 	collectEffectiveClipDims,
 	type Dims,
@@ -133,6 +134,7 @@ function buildNativeClipList(document: AxcutDocument): CompositorClipInput[] {
 				sourceEndSec,
 				webcamOffsetSec: camera.offsetSec,
 				hasAudio: true,
+				...clipRotations(asset),
 			},
 		];
 	});

@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { builtInLook } from "../../src/lib/ai-edition/looks/catalog";
 import { type AxcutDocument, createEmptyDocument } from "../../src/lib/ai-edition/schema";
 import {
 	type LuaTable,
@@ -320,6 +321,70 @@ describe("buildResolveExport", () => {
 		expect(retime?.opts).toMatchObject({ speed: 2, startSec: 6, endSec: 8 });
 	});
 
+	describe("a turned picture is baked into the prepared copy", () => {
+		const turned = (over: { camera?: 90 | 180 | 270; main?: 90 | 180 | 270 }) => {
+			const base = doc();
+			const a = base.assets[0];
+			return {
+				...base,
+				assets: [
+					{
+						...a,
+						// The stored size is the upright picture: a file turned 90 stores its sides swapped.
+						video: { ...a.video, ...(over.main ? { rotation: over.main } : {}) },
+						cameraTrack: {
+							...a.cameraTrack,
+							...(over.camera ? { rotation: over.camera, width: 720, height: 1280 } : {}),
+						},
+					},
+				],
+			} as AxcutDocument;
+		};
+		const rotationOf = (name: string) => {
+			const call = media.calls.find((c) => c.fn === "video" && c.dst.endsWith(name));
+			if (!call) throw new Error(`no prepared video ${name}`);
+			return (call.opts as { rotation?: number }).rotation;
+		};
+
+		it("turns the camera file, whole and as a retimed piece, and the sample data follow the stored size", async () => {
+			const d = deps();
+			const result = await run(turned({ camera: 90 }), d);
+			if (!result.ok) throw new Error(result.message);
+			expect(rotationOf("cam-rec-webcam.mov")).toBe(90);
+			expect(rotationOf("cam-003.mov")).toBe(90);
+			expect(rotationOf("rec.mp4")).toBeUndefined();
+			expect(rotationOf("seg-003.mov")).toBeUndefined();
+			// The data describe the upright picture: the stored (swapped) width, not the file's.
+			expect(d.sampled.find((s) => s.role === "camera")?.webcamW).toBe(720);
+		});
+
+		it("turns the take's own picture, whole and as a retimed piece, and leaves the camera alone", async () => {
+			const result = await run(turned({ main: 270 }), deps());
+			if (!result.ok) throw new Error(result.message);
+			expect(rotationOf("rec.mov")).toBe(270);
+			expect(rotationOf("seg-003.mov")).toBe(270);
+			expect(rotationOf("cam-rec-webcam.webm")).toBeUndefined();
+			expect(rotationOf("cam-003.mov")).toBeUndefined();
+		});
+
+		it("passes no rotation for a picture that is not turned", async () => {
+			const result = await run(doc(), deps());
+			if (!result.ok) throw new Error(result.message);
+			for (const c of media.calls.filter((x) => x.fn === "video")) {
+				expect((c.opts as { rotation?: number }).rotation).toBeUndefined();
+			}
+		});
+
+		it("names a turned file .mov: it is re-encoded, not cloned", async () => {
+			const result = await run(turned({ camera: 90, main: 90 }), deps());
+			if (!result.ok) throw new Error(result.message);
+			const files = await fs.readdir(path.join(result.folder, "media"));
+			expect(files).toContain("rec.mov");
+			expect(files).toContain("cam-rec-webcam.mov");
+			expect(files).not.toContain("rec.mp4");
+		});
+	});
+
 	it("warns that privacy blur is not carried", async () => {
 		const d = doc({
 			annotations: [
@@ -455,6 +520,216 @@ describe("buildResolveExport", () => {
 		// No piece of the caption reaches the scene, so no overlay is exported.
 		expect(scenes[0].annotations).toEqual([]);
 		expect(await fs.readdir(path.join(result.folder, "media"))).not.toContain("overlay.mov");
+	});
+
+	it("builds the scene without captions for a project with a look, captions on and speech to caption", async () => {
+		const scenes: Array<{ annotations: unknown[] }> = [];
+		const dp = deps({
+			resolveScene: (json) => {
+				scenes.push(JSON.parse(json));
+				return json;
+			},
+		});
+		const look = builtInLook("filmareto");
+		if (!look) throw new Error("the Filmareto look is missing from the catalog");
+		const base = doc();
+		// The Filmareto look keeps `enabled` in the stored blob, and that is what `withoutCaptions`
+		// switches off. The words are before the 2 to 4 s trim, so without that switch the cues of
+		// the look would reach the scene as caption annotations.
+		const words = ["So", "today", "we", "record", "the", "screen."].map((text, i) => ({
+			id: `w${i + 1}`,
+			segmentId: "s1",
+			startSec: i * 0.3,
+			endSec: (i + 1) * 0.3,
+			text,
+		}));
+		const result = await run(
+			doc({
+				project: { ...base.project, look },
+				transcripts: [
+					{
+						assetId: "a1",
+						language: "en",
+						segments: [
+							{
+								id: "s1",
+								kind: "speech",
+								startSec: 0,
+								endSec: 1.8,
+								text: words.map((word) => word.text).join(" "),
+								wordIds: words.map((word) => word.id),
+							},
+						],
+						words,
+					},
+				],
+				legacyEditor: {
+					speedRegions: [{ id: "s1", startMs: 6000, endMs: 8000, speed: 2 }],
+					captions: { enabled: true },
+				},
+			} as unknown as Partial<AxcutDocument>),
+			dp,
+		);
+		if (!result.ok) throw new Error(result.message);
+		expect(scenes[0].annotations).toEqual([]);
+		expect(await fs.readdir(path.join(result.folder, "media"))).not.toContain("overlay.mov");
+	});
+
+	it("builds the scene without emphasis for a project with a look, kept emphasis and captions on", async () => {
+		const scenes: Array<{ annotations: Array<{ id: string }> }> = [];
+		const dp = deps({
+			resolveScene: (json) => {
+				scenes.push(JSON.parse(json));
+				return json;
+			},
+		});
+		const look = builtInLook("filmareto");
+		if (!look) throw new Error("the Filmareto look is missing from the catalog");
+		const base = doc();
+		// A kept Box and a kept Counter, both before the 2 to 4 s trim: with captions on they would
+		// reach the scene as `emph-` regions (and the subtitle as `caption-` ones). Emphasis is part
+		// of the captions, so a Resolve export leaves it out with them.
+		const words = ["We", "got", "10", "clients", "today", "on-screen."].map((text, i) => ({
+			id: `w${i + 1}`,
+			segmentId: "s1",
+			startSec: i * 0.3,
+			endSec: (i + 1) * 0.3,
+			text,
+		}));
+		const emphasis = [
+			{ id: "e1", fromWordId: "w3", toWordId: "w4", kind: "counter", suggested: false },
+			{ id: "e2", fromWordId: "w5", toWordId: "w6", kind: "box", suggested: false },
+		];
+		const result = await run(
+			doc({
+				project: { ...base.project, look },
+				transcripts: [
+					{
+						assetId: "a1",
+						language: "en",
+						segments: [
+							{
+								id: "s1",
+								kind: "speech",
+								startSec: 0,
+								endSec: 1.8,
+								text: words.map((word) => word.text).join(" "),
+								wordIds: words.map((word) => word.id),
+							},
+						],
+						words,
+						emphasis,
+					},
+				],
+				legacyEditor: {
+					speedRegions: [{ id: "s1", startMs: 6000, endMs: 8000, speed: 2 }],
+					captions: { enabled: true },
+				},
+			} as unknown as Partial<AxcutDocument>),
+			dp,
+		);
+		if (!result.ok) throw new Error(result.message);
+		const ids = scenes[0].annotations.map((annotation) => annotation.id);
+		expect(ids.filter((id) => id.startsWith("emph-"))).toEqual([]);
+		expect(ids.filter((id) => id.startsWith("caption-"))).toEqual([]);
+	});
+
+	it("puts the speech graphics in the overlay, not the subtitle or the emphasis", async () => {
+		const scenes: Array<{ annotations: Array<{ id: string }> }> = [];
+		const overlays: Array<{ annotations: Array<{ id: string }> }> = [];
+		const dp = deps({
+			resolveScene: (json) => {
+				scenes.push(JSON.parse(json));
+				return json;
+			},
+			exportAlpha: async (_c, outPath, json) => {
+				overlays.push(JSON.parse(json));
+				await fs.writeFile(outPath, "x");
+				return {};
+			},
+		});
+		const look = builtInLook("filmareto");
+		if (!look) throw new Error("the Filmareto look is missing from the catalog");
+		const base = doc();
+		const words = ["We", "got", "10", "clients", "today", "on-screen."].map((text, i) => ({
+			id: `w${i + 1}`,
+			segmentId: "s1",
+			startSec: i * 0.3,
+			endSec: (i + 1) * 0.3,
+			text,
+		}));
+		const transcript = (graphics: unknown[]) => ({
+			assetId: "a1",
+			language: "en",
+			segments: [
+				{
+					id: "s1",
+					kind: "speech",
+					startSec: 0,
+					endSec: 1.8,
+					text: words.map((word) => word.text).join(" "),
+					wordIds: words.map((word) => word.id),
+				},
+			],
+			words,
+			emphasis: [{ id: "e2", fromWordId: "w5", toWordId: "w6", kind: "box", suggested: false }],
+			graphics,
+		});
+		const pill = {
+			id: "g1",
+			fromWordId: "w1",
+			toWordId: "w2",
+			kind: "pill",
+			fields: { text: "Hi" },
+		};
+		const steps = {
+			id: "g2",
+			fromWordId: "w3",
+			toWordId: "w4",
+			kind: "steps",
+			fields: {},
+			rows: [
+				{ wordId: "w3", text: "One" },
+				{ wordId: "w4", text: "Two" },
+			],
+		};
+		const build = (graphics: unknown[]) =>
+			run(
+				doc({
+					project: { ...base.project, look },
+					transcripts: [transcript(graphics)],
+					annotations: [
+						{
+							id: "b1",
+							startMs: 0,
+							endMs: 1500,
+							type: "blur",
+							content: "",
+							position: { x: 10, y: 10 },
+							size: { width: 20, height: 20 },
+							zIndex: 1,
+						},
+					],
+					legacyEditor: {
+						speedRegions: [{ id: "s1", startMs: 6000, endMs: 8000, speed: 2 }],
+						captions: { enabled: true },
+					},
+				} as unknown as Partial<AxcutDocument>),
+				dp,
+			);
+		const result = await build([pill, steps]);
+		if (!result.ok) throw new Error(result.message);
+		const ids = scenes[0].annotations.map((annotation) => annotation.id);
+		expect(ids.filter((id) => id.startsWith("sg-")).length).toBeGreaterThan(0);
+		expect(ids.filter((id) => id.startsWith("emph-"))).toEqual([]);
+		expect(ids.filter((id) => id.startsWith("caption-"))).toEqual([]);
+		expect(await fs.readdir(path.join(result.folder, "media"))).toContain("overlay.mov");
+		// The blur is warned about and is not in the overlay (Decision 2).
+		expect(result.warnings).toContain("Privacy blur is not in the Resolve export yet");
+		expect(overlays).toHaveLength(1);
+		const inOverlay = overlays[0].annotations as Array<{ id: string; kind?: string }>;
+		expect(inOverlay.some((a) => a.id.startsWith("sg-"))).toBe(true);
+		expect(inOverlay.some((a) => a.kind === "blur")).toBe(false);
 	});
 
 	it("warns about imported audio tracks", async () => {

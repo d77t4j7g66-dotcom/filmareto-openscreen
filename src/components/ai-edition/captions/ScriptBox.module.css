@@ -1,0 +1,84 @@
+/* The script box under the caption line list: one quiet row that opens onto a field. Free rows,
+   no card: the field is the only thing with a surface. */
+
+.disclosure {
+	display: flex;
+	align-items: center;
+	gap: var(--sp-1);
+	width: calc(100% - 2 * var(--sp-4));
+	margin: var(--sp-1) var(--sp-4);
+	padding: var(--sp-2) 0;
+	border: 0;
+	background: transparent;
+	font: 600 13px/1.3 var(--font-body);
+	color: var(--fg-2);
+	text-align: left;
+	cursor: pointer;
+}
+.disclosure:hover {
+	color: var(--fg);
+}
+.disclosure:focus-visible,
+.field:focus-visible {
+	outline: 2px solid var(--accent-ring);
+	outline-offset: 2px;
+}
+
+.chevron {
+	flex: none;
+	color: var(--muted);
+	transition: transform var(--motion-fast) var(--ease);
+}
+.disclosure[aria-expanded="true"] .chevron {
+	transform: rotate(90deg);
+}
+
+.body {
+	display: flex;
+	flex-direction: column;
+	gap: var(--sp-2);
+	margin: 0 var(--sp-4) var(--sp-3);
+}
+
+.field {
+	box-sizing: border-box;
+	width: 100%;
+	min-height: 96px;
+	padding: var(--sp-2) var(--sp-3);
+	border: 1px solid var(--border);
+	border-radius: var(--r-sm);
+	background: var(--surface-2);
+	font: 400 13px/1.5 var(--font-body);
+	color: var(--fg);
+	resize: vertical;
+}
+.field::placeholder {
+	color: var(--muted);
+}
+.field:focus {
+	border-color: var(--border-hi);
+	outline: none;
+}
+.field:focus-visible {
+	outline: 2px solid var(--accent-ring);
+	outline-offset: 0;
+}
+
+/* Under the field, quieter than the note beside the button: what the box reads a line as. */
+.hint {
+	margin: 0;
+	font: 400 11.5px/1.5 var(--font-body);
+	color: var(--muted);
+}
+
+.actions {
+	display: flex;
+	align-items: center;
+	gap: var(--sp-3);
+}
+
+.note {
+	margin: 0;
+	font: 400 12px/1.4 var(--font-body);
+	color: var(--muted);
+}

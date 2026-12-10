@@ -3,6 +3,7 @@ import { insertGeneratedClip } from "../document/insertion";
 import type { AxcutDocument, AxcutTranscript } from "../schema";
 import { contrastRatio, MIN_TEXT_CONTRAST } from "../textContrast";
 import { captionCuesToTextRegions, deriveCaptionCues, layOutCaptionWords } from "./cues";
+import * as captions from "./index";
 import type { CaptionSettings, CaptionStyleId } from "./settings";
 import {
 	CAPTION_PLATE_OPACITY_MAX,
@@ -22,15 +23,7 @@ import {
 	getCaptionSettings,
 	patchCaptionSettings,
 } from "./settings";
-import { CAPTION_STYLE_GROUPS } from "./styleCatalog";
-import {
-	captionTranslationUnits,
-	getCaptionTranslations,
-	putCaptionTranslation,
-	removeCaptionTranslation,
-	translationCoverage,
-	untranslatedUnits,
-} from "./translations";
+import { captionTranslationUnits, getCaptionTranslations } from "./translations";
 
 function transcript(): AxcutTranscript {
 	return {
@@ -146,7 +139,11 @@ describe("caption settings", () => {
 	});
 
 	it("swaps min/max words when they are set the wrong way round", () => {
-		const next = patchCaptionSettings(doc(), { minWordsPerLine: 9, maxWordsPerLine: 3 });
+		const next = patchCaptionSettings(doc(), {
+			lineRules: "legacy",
+			minWordsPerLine: 9,
+			maxWordsPerLine: 3,
+		});
 		expect(getCaptionSettings(next)).toMatchObject({ minWordsPerLine: 3, maxWordsPerLine: 9 });
 	});
 
@@ -553,69 +550,74 @@ describe("captionCuesToTextRegions", () => {
 	});
 });
 
-describe("caption translations", () => {
-	it("stores a translation without touching the transcript", () => {
+describe("caption translations, read only", () => {
+	// A project made before the looks keeps its translation in the file and keeps drawing it until a
+	// look is chosen: written straight into the blob, as such a file has it. Nothing in the app writes
+	// one any more.
+	const withTranslation = (
+		base: AxcutDocument,
+		language: string,
+		assetId: string,
+		segments: Record<string, string>,
+	): AxcutDocument => {
+		const blob = (base.legacyEditor ?? {}) as Record<string, unknown>;
+		const layers = (blob.captionTranslations ?? {}) as Record<
+			string,
+			{ byAsset?: Record<string, Record<string, string>> }
+		>;
+		return {
+			...base,
+			legacyEditor: {
+				...blob,
+				captionTranslations: {
+					...layers,
+					[language]: {
+						label: language === "fr" ? "Français" : language,
+						byAsset: { ...(layers[language]?.byAsset ?? {}), [assetId]: segments },
+					},
+				},
+			},
+		} as AxcutDocument;
+	};
+
+	it("has no writer left: the app only shows a translation an old project already has", () => {
+		for (const name of [
+			"putCaptionTranslation",
+			"removeCaptionTranslation",
+			"untranslatedUnits",
+			"translationCoverage",
+		]) {
+			expect(name in captions).toBe(false);
+		}
+		expect(typeof captions.getCaptionTranslations).toBe("function");
+		expect(typeof captions.captionTranslationUnits).toBe("function");
+	});
+
+	it("reads a stored translation without touching the transcript", () => {
 		const before = doc();
-		const after = putCaptionTranslation(before, {
-			language: "fr",
-			label: "Français",
-			assetId: "asset-1",
-			segments: { seg_1: "bonjour" },
-		});
+		const after = withTranslation(before, "fr", "asset-1", { seg_1: "bonjour" });
 		expect(after.transcripts).toEqual(before.transcripts);
-		expect(getCaptionTranslations(after).fr.byAsset["asset-1"]).toEqual({ seg_1: "bonjour" });
-	});
-
-	it("merges a second run into the same language layer", () => {
-		let d = putCaptionTranslation(doc(), {
+		expect(getCaptionTranslations(after).fr).toMatchObject({
 			language: "fr",
 			label: "Français",
-			assetId: "asset-1",
-			segments: { seg_1: "bonjour" },
-		});
-		d = putCaptionTranslation(d, {
-			language: "fr",
-			label: "Français",
-			assetId: "asset-1",
-			segments: { seg_2: "au revoir" },
-		});
-		expect(getCaptionTranslations(d).fr.byAsset["asset-1"]).toEqual({
-			seg_1: "bonjour",
-			seg_2: "au revoir",
+			byAsset: { "asset-1": { seg_1: "bonjour" } },
 		});
 	});
 
-	it("reports only the units still missing a translation", () => {
-		const d = putCaptionTranslation(doc(), {
-			language: "fr",
-			label: "Français",
-			assetId: "asset-1",
-			segments: { "u:seg_1": "bonjour" },
-		});
-		const pending = untranslatedUnits(transcript(), getCaptionTranslations(d), "fr");
-		expect(pending.map((u) => u.id)).toEqual(["u:seg_2"]);
-		expect(translationCoverage(transcript(), getCaptionTranslations(d), "fr")).toEqual({
-			translated: 1,
-			total: 2,
-		});
+	it("reads each language layer a project holds", () => {
+		const d = withTranslation(
+			withTranslation(doc(), "fr", "asset-1", { seg_1: "bonjour" }),
+			"es",
+			"asset-1",
+			{ seg_1: "hola" },
+		);
+		expect(Object.keys(getCaptionTranslations(d)).sort()).toEqual(["es", "fr"]);
 	});
 
-	it("removing a language leaves the transcript and other languages intact", () => {
-		let d = putCaptionTranslation(doc(), {
-			language: "fr",
-			label: "Français",
-			assetId: "asset-1",
-			segments: { seg_1: "bonjour" },
-		});
-		d = putCaptionTranslation(d, {
-			language: "es",
-			label: "Español",
-			assetId: "asset-1",
-			segments: { seg_1: "hola" },
-		});
-		const after = removeCaptionTranslation(d, "fr");
-		expect(Object.keys(getCaptionTranslations(after))).toEqual(["es"]);
-		expect(after.transcripts).toEqual(doc().transcripts);
+	it("reads nothing from a project that has none, or whose layer is not an object", () => {
+		expect(getCaptionTranslations(doc())).toEqual({});
+		const broken = { ...doc(), legacyEditor: { captionTranslations: { fr: "bonjour" } } };
+		expect(getCaptionTranslations(broken as unknown as AxcutDocument)).toEqual({});
 	});
 });
 
@@ -700,7 +702,13 @@ describe("translated caption layout", () => {
 	});
 
 	it("lays the original out the same way, so switching language only swaps text", () => {
-		const settings = { ...ON, minWordsPerLine: 2, maxWordsPerLine: 4 };
+		// A parity test of the legacy grouping between languages: a translation never uses the engine.
+		const settings = {
+			...ON,
+			lineRules: "legacy" as const,
+			minWordsPerLine: 2,
+			maxWordsPerLine: 4,
+		};
 		const original = deriveCaptionCues(wordPerSegmentDoc(), settings, {});
 		for (const cue of original) {
 			expect(cue.text.split(" ").length).toBeGreaterThan(1);
@@ -743,7 +751,8 @@ describe("captions over an inserted word", () => {
 
 	it("moves every cue after the insertion by exactly the clip's length", () => {
 		const cues = deriveCaptionCues(inserted(), ON, {});
-		expect(cues[cues.length - 1].endMs).toBeCloseTo(6000 + GEN_MS, 0);
+		// The last line stays up for 1 s after its last word.
+		expect(cues[cues.length - 1].endMs).toBeCloseTo(6000 + GEN_MS + 1000, 0);
 	});
 
 	it("gives the inserted word a line of its own, over the clip that plays it", () => {
@@ -782,7 +791,10 @@ describe("captions that follow the words", () => {
 	});
 
 	it("lights each word in turn on one shared texture, popping only the first", () => {
-		const regions = captionCuesToTextRegions([three], withStyle("punch"), 9 / 16);
+		// `three` is an as-spoken cue the draw step puts in capitals: the legacy rules do that, the
+		// plugin rules expect the engine to have done it already.
+		const punch = { ...withStyle("punch"), lineRules: "legacy" as const };
+		const regions = captionCuesToTextRegions([three], punch, 9 / 16);
 		expect(regions.map((r) => [r.startMs, r.endMs])).toEqual([
 			[1000, 2000],
 			[2000, 3000],
@@ -974,12 +986,6 @@ describe("what a word does while it is said", () => {
 			1,
 		);
 		expect(emphasized).toBe(1);
-	});
-
-	it("names every style in a group, once", () => {
-		const grouped = CAPTION_STYLE_GROUPS.flatMap((group) => group.styles);
-		expect(new Set(grouped).size).toBe(grouped.length);
-		expect([...grouped].sort()).toEqual(Object.keys(CAPTION_STYLES).sort());
 	});
 
 	it("lets a face push a phrase down below the chin", () => {

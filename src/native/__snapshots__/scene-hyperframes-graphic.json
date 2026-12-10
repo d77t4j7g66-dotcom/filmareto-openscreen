@@ -1,0 +1,41 @@
+[
+	{
+		"id": 0,
+		"startSec": 1,
+		"endSec": 1.5,
+		"clipIndex": 0,
+		"kind": "image",
+		"x": 0.1,
+		"y": 0.1,
+		"w": 0.8,
+		"h": 0.3,
+		"zIndex": 0,
+		"imagePath": "/tmp/g/frame-0.png"
+	},
+	{
+		"id": 1,
+		"startSec": 1.5,
+		"endSec": 3.5,
+		"clipIndex": 0,
+		"kind": "image",
+		"x": 0.1,
+		"y": 0.1,
+		"w": 0.8,
+		"h": 0.3,
+		"zIndex": 0,
+		"imagePath": "/tmp/g/frame-1.png"
+	},
+	{
+		"id": 2,
+		"startSec": 3.5,
+		"endSec": 4,
+		"clipIndex": 0,
+		"kind": "image",
+		"x": 0.1,
+		"y": 0.1,
+		"w": 0.8,
+		"h": 0.3,
+		"zIndex": 0,
+		"imagePath": "/tmp/g/frame-2.png"
+	}
+]

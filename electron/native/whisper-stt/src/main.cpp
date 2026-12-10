@@ -39,6 +39,7 @@
 
 #include "whisper.h"
 #include "ctc_aligner.h"
+#include "dtw_preset.h"
 
 #include <algorithm>
 #include <atomic>
@@ -343,7 +344,13 @@ int main(int argc, char** argv) {
 	                             // /inference handler still runs, but skipping
 	                             // the request is wasted work.
 	cparams.dtw_token_timestamps = true;
-	cparams.dtw_aheads_preset    = WHISPER_AHEADS_SMALL;
+	// The alignment heads are a property of the trained model, so the model file
+	// says which list to load (src/dtw_preset.h). SMALL's list on the 24-layer
+	// medium model loads silently and aligns on the wrong heads; unknown models
+	// keep SMALL, as before.
+	const osc::DtwPick dtw_heads = osc::pick_dtw_preset_for_model(model_path);
+	cparams.dtw_aheads_preset    = dtw_heads.preset;
+	log("DTW alignment heads: " + dtw_heads.name + " (" + dtw_heads.reason + ")");
 	whisper_context* ctx = whisper_init_from_file_with_params(model_path.c_str(), cparams);
 	if (!ctx && cparams.use_gpu) {
 		// Metal/Vulkan allocation can fail transiently when the editor or another

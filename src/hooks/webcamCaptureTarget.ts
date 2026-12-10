@@ -64,18 +64,64 @@ export function webcamPresetFor(quality: WebcamQualityId | undefined): WebcamQua
  * Sizes are `ideal`, never `exact` or `min`: a camera that tops out at 720p has
  * to keep working. `exact` turns "record it a bit smaller" into
  * OverconstrainedError, and the recording then has no camera at all.
+ *
+ * `portrait` is for a camera that delivers upright frames (a gimbal such as the
+ * DJI Pocket 4P sends 1080x1920): the preset is a box with no orientation, so
+ * the ideal width and height swap and the browser leans towards the upright
+ * format instead of the landscape one.
  */
 export function webcamVideoConstraints(
 	deviceId: string | undefined,
 	quality?: WebcamQualityId,
+	portrait?: boolean,
 ): MediaTrackConstraints {
 	const preset = webcamPresetFor(quality);
 	return {
 		...(deviceId ? { deviceId: { exact: deviceId } } : {}),
-		width: { ideal: preset.width },
-		height: { ideal: preset.height },
+		width: { ideal: portrait ? preset.height : preset.width },
+		height: { ideal: portrait ? preset.width : preset.height },
 		frameRate: { ideal: WEBCAM_TARGET_FRAME_RATE, max: WEBCAM_TARGET_FRAME_RATE },
 	};
+}
+
+/**
+ * Turns the request round for a camera that only delivers portrait frames, once its stream is open.
+ *
+ * Every stream is first asked for the landscape preset (`webcamVideoConstraints` with no
+ * `portrait`). A camera whose formats are all upright (a DJI Pocket 4P: 1080x1920 at most) cannot
+ * give that, and Chromium's default crop-and-scale would then cut a landscape or square slice out
+ * of its picture. So the track's capabilities are read, and ONLY where the largest height is
+ * larger than the largest width (a portrait camera) the track is asked again for the preset's
+ * upright size. A landscape or square camera gets no second call: its stream stays exactly as it
+ * was opened, with no flicker. "Portrait" here is what the camera can deliver, never the user's
+ * "Rotate camera" turn: a camera on its side still delivers landscape frames.
+ *
+ * Capabilities that cannot be read (missing, throwing, without sizes) leave the stream alone, and
+ * a refused request keeps the stream as it was: nothing here throws. The device is not named
+ * again: the track is already the device's, and a `deviceId` in `applyConstraints` adds nothing
+ * but a way for it to be refused.
+ */
+export async function fitPortraitCamera(
+	stream: MediaStream,
+	quality?: WebcamQualityId,
+): Promise<void> {
+	for (const track of stream.getVideoTracks()) {
+		let widest: unknown;
+		let tallest: unknown;
+		try {
+			const capabilities = track.getCapabilities?.();
+			widest = capabilities?.width?.max;
+			tallest = capabilities?.height?.max;
+		} catch {
+			continue;
+		}
+		if (typeof widest !== "number" || typeof tallest !== "number" || !(tallest > widest)) continue;
+		try {
+			await track.applyConstraints(webcamVideoConstraints(undefined, quality, true));
+		} catch (error) {
+			console.warn("[camera] a portrait camera kept the size it opened at:", error);
+		}
+	}
 }
 
 /**

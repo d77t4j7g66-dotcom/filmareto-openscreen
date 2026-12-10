@@ -1,0 +1,56 @@
+/* The Emphasis block of the Captions pane and its rows in Customize. Free rows on the pane, no card:
+   one neutral ramp, the app's 4px grid (--sp-*). */
+
+.section {
+	margin: 0 var(--sp-4) var(--sp-3);
+	display: flex;
+	flex-direction: column;
+	gap: var(--sp-3);
+}
+
+.note {
+	margin: 0;
+	font: 400 12px/1.5 var(--font-body);
+	color: var(--muted);
+}
+
+.suggested {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--sp-2);
+}
+
+.count {
+	font: 500 12px var(--font-body);
+	color: var(--fg);
+}
+
+.actions {
+	display: flex;
+	flex-wrap: wrap;
+	gap: var(--sp-2);
+}
+
+.packs {
+	margin: 0 var(--sp-4) var(--sp-3);
+	display: grid;
+	grid-template-columns: repeat(3, minmax(0, 1fr));
+	gap: var(--sp-2);
+}
+
+/* A pack button in a third of a narrow pane: less padding, and a long translation is cut with an
+   ellipsis, never wrapped or pushed out of its column. */
+.pack {
+	padding: 0 var(--sp-2);
+	min-width: 0;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	display: block;
+	line-height: 34px;
+}
+
+.pack[aria-pressed="true"] {
+	background: color-mix(in oklab, var(--fg) 18%, transparent);
+}

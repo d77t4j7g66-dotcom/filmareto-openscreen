@@ -59,6 +59,9 @@ pub struct LayerCB {
     /// en px locaux comme `fx`/`src_prev`, et `trail_mb` = `[taps, force, 0, 0]` de son flou de
     /// mouvement, ceux du mode 0 (`mb.xy`). `trail_mb` nul ailleurs : aucun tap, rien n'est lu.
     /// Mode 18 incliné : les mêmes coins d'avant, en fractions de la sortie (`screen_trail_cb`).
+    /// Mode 0 avec un effet d'arrière-plan (`fx.z` > 0) : où la frame se pose dans l'entrée du
+    /// modèle de segmentation, `[x, y, w, h]` en fractions de cette entrée
+    /// (`ModelInputRect::lookup_uniform`) ; nul = elle la remplit. Sert au seul MSL pour l'instant.
     pub trail_a: [f32; 4],
     pub trail_b: [f32; 4],
     pub trail_mb: [f32; 4],

@@ -3,6 +3,7 @@ import { constants as fsConstants } from "node:fs";
 import { copyFile, mkdtemp, open, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import type { QuarterTurns } from "../../src/lib/ai-edition/document/cameraRotation";
 import { RESOLVE_FPS } from "../../src/lib/resolve-export/plan";
 import type { SceneBackground } from "../../src/native/sceneDescription";
 
@@ -152,39 +153,34 @@ async function encodeTo(
 }
 
 /**
- * A CFR 30 fps `.mov` of the take (or of a piece of it, retimed). Output frame i shows the
- * source at t = S + i * speed / 30 (S = startSec, or 0), with source time = the decoder PTS.
+ * The ffmpeg filters that turn a picture clockwise by `rotation`: `transpose=1` is 90 clockwise,
+ * `transpose=2` is 90 counter-clockwise (so 270 clockwise). None for 0 or no rotation.
  *
- * - CFR at 30 fps, speed 1, no range, starting at 0: cloned as is. Any other rate (25, 29.97,
- *   60...) is re-encoded, because the samples index 30 fps frames.
- * - `frames` (retimed pieces): the output has EXACTLY that many frames. A source that ends early
- *   gets its last picture held (`tpad=stop_mode=clone`), a longer one is cut (`-frames:v`).
- * - Otherwise `fps=30:start_time=0` first (the 30 fps grid, held frames repeated and a late
- *   start padded with the first picture), then `trim`, then `setpts=(PTS-STARTPTS)/speed,fps=30`.
- *   The grid goes BEFORE the cut and there is no input seeking: an accurate `-ss` drops a held
- *   frame that spans the cut and pulls the next one in. Decoding from the start is the price.
+ * This is the USER's rotation only (`asset.cameraTrack.rotation` / `asset.video.rotation`). A
+ * container display-matrix tag is not handled here: ffmpeg's CLI turns it itself (autorotate) at
+ * the head of the filter graph, so these filters see the picture already tag-upright.
  */
-export async function prepareVideo(
-	ffmpeg: string,
-	src: string,
-	dst: string,
-	opts: {
-		speed: number;
-		startSec?: number;
-		endSec?: number;
-		timing?: FrameTiming;
-		/** Exact number of output frames. */
-		frames?: number;
-	},
-): Promise<{ cloned: boolean }> {
-	checkSpeed(opts.speed);
-	// A caller that already probed the file passes its timing, so it is demuxed once.
-	const timing = opts.timing ?? (await probeFrameTiming(ffmpeg, src));
-	if (opts.speed === 1 && !hasRange(opts) && canCloneVideo(timing)) {
-		await cloneOrCopy(src, dst);
-		return { cloned: true };
-	}
-	const filters = [`fps=${FPS}:start_time=0`];
+export function rotationFilters(rotation?: QuarterTurns): string[] {
+	if (rotation === 90) return ["transpose=1"];
+	if (rotation === 180) return ["transpose=1", "transpose=1"];
+	if (rotation === 270) return ["transpose=2"];
+	return [];
+}
+
+/**
+ * The `-vf` filters of `prepareVideo`'s re-encode, in order: the turn (if any), the 30 fps grid,
+ * then the cut and retime, then the exact-length pad. The turn comes first: it is a per-frame
+ * change of picture that touches no timing, and the grid, `trim` and `tpad` then see the final
+ * picture.
+ */
+export function videoFilterChain(opts: {
+	speed: number;
+	startSec?: number;
+	endSec?: number;
+	frames?: number;
+	rotation?: QuarterTurns;
+}): string[] {
+	const filters = [...rotationFilters(opts.rotation), `fps=${FPS}:start_time=0`];
 	if (hasRange(opts)) {
 		const start = opts.startSec ?? 0;
 		// At least one output frame, however short the piece.
@@ -203,6 +199,50 @@ export async function prepareVideo(
 		// Generous on purpose: `-frames:v` below cuts to the exact count whatever the shortfall was.
 		filters.push(`tpad=stop_mode=clone:stop_duration=${(exact / FPS + 1).toFixed(6)}`);
 	}
+	return filters;
+}
+
+/**
+ * A CFR 30 fps `.mov` of the take (or of a piece of it, retimed). Output frame i shows the
+ * source at t = S + i * speed / 30 (S = startSec, or 0), with source time = the decoder PTS.
+ *
+ * - CFR at 30 fps, speed 1, no range, starting at 0, not turned: cloned as is. Any other rate
+ *   (25, 29.97, 60...) is re-encoded, because the samples index 30 fps frames.
+ * - `rotation` (the picture's user turn, clockwise): the picture is baked upright into the copy,
+ *   so Resolve, which knows nothing of the turn, shows what the sample data describe. A turned
+ *   file is never cloned. Only the user turn is applied here (see `rotationFilters`).
+ * - `frames` (retimed pieces): the output has EXACTLY that many frames. A source that ends early
+ *   gets its last picture held (`tpad=stop_mode=clone`), a longer one is cut (`-frames:v`).
+ * - Otherwise `fps=30:start_time=0` first (the 30 fps grid, held frames repeated and a late
+ *   start padded with the first picture), then `trim`, then `setpts=(PTS-STARTPTS)/speed,fps=30`.
+ *   The grid goes BEFORE the cut and there is no input seeking: an accurate `-ss` drops a held
+ *   frame that spans the cut and pulls the next one in. Decoding from the start is the price.
+ */
+export async function prepareVideo(
+	ffmpeg: string,
+	src: string,
+	dst: string,
+	opts: {
+		speed: number;
+		startSec?: number;
+		endSec?: number;
+		timing?: FrameTiming;
+		/** Exact number of output frames. */
+		frames?: number;
+		/** Clockwise quarter turns to bake in; absent or 0 leaves the picture as it is. */
+		rotation?: QuarterTurns;
+	},
+): Promise<{ cloned: boolean }> {
+	checkSpeed(opts.speed);
+	// A caller that already probed the file passes its timing, so it is demuxed once.
+	const timing = opts.timing ?? (await probeFrameTiming(ffmpeg, src));
+	if (!opts.rotation && opts.speed === 1 && !hasRange(opts) && canCloneVideo(timing)) {
+		await cloneOrCopy(src, dst);
+		return { cloned: true };
+	}
+	const filters = videoFilterChain(opts);
+	const exact =
+		opts.frames !== undefined && opts.frames > 0 ? Math.max(1, Math.round(opts.frames)) : null;
 	await encodeTo(
 		ffmpeg,
 		dst,

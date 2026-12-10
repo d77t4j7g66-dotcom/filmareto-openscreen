@@ -32,6 +32,7 @@ import {
 	readRecordingFrame,
 	readWebcamAnchor,
 	readWebcamMask,
+	resolveWebcamMask,
 	type WebcamAnchor,
 	type WebcamMask,
 } from "@/lib/projectDefaults";
@@ -151,6 +152,12 @@ export interface EditorSettingsSnapshot {
 	webcamMaskShape: WebcamMask;
 	/** 0 square corners to 1 fully round, a fraction of half the camera's short side. */
 	webcamRoundness: number;
+	/**
+	 * Whether the project (or the clip) stores a shape or a roundness at all. Read from what is on
+	 * disk and never written: false is the factory square, which `webcamMaskFor` may replace with
+	 * a portrait camera's own shape; true is a look somebody set, which always stands.
+	 */
+	webcamMaskChosen: boolean;
 	webcamMirrored: boolean;
 	webcamReactiveZoom: boolean;
 	webcamSizePreset: WebcamSizePreset;
@@ -167,6 +174,9 @@ export interface EditorSettingsSnapshot {
 	/** Picture-in-picture: the camera's distance from the border, percent of the short side. */
 	webcamMargin: number;
 	webcamShadow: number;
+	/** The stroke around the camera, in tenths of a percent of the frame's short side (0: none). */
+	webcamBorder: number;
+	webcamBorderColor: string;
 	/** "Camera over screen": the camera's own padding, in percent of the frame's width. */
 	webcamPadLeft: number;
 	webcamPadRight: number;
@@ -216,6 +226,7 @@ export const DEFAULT_EDITOR_SETTINGS: EditorSettingsSnapshot = {
 	webcamCropRegion: DEFAULT_CROP_REGION,
 	webcamCropPan: DEFAULT_CROP_PAN,
 	webcamCoverPan: null,
+	webcamMaskChosen: false,
 	audioGainDb: 0,
 	recordingSystemGainDb: 0,
 	recordingMicGainDb: 0,
@@ -264,6 +275,8 @@ interface LegacyShape {
 	freeCamWidth?: number;
 	webcamMargin?: number;
 	webcamShadow?: number;
+	webcamBorder?: number;
+	webcamBorderColor?: string;
 	webcamPadLeft?: number;
 	webcamPadRight?: number;
 	webcamPadBottom?: number;
@@ -441,6 +454,7 @@ export function getEditorSettings(doc: AxcutDocument | null | undefined): Editor
 		),
 		webcamMaskShape: webcamMask.shape,
 		webcamRoundness: webcamMask.roundness,
+		webcamMaskChosen: webcamMask.chosen,
 		webcamMirrored: bool(legacy?.webcamMirrored, DEFAULT_EDITOR_SETTINGS.webcamMirrored),
 		webcamReactiveZoom: bool(
 			legacy?.webcamReactiveZoom,
@@ -469,6 +483,8 @@ export function getEditorSettings(doc: AxcutDocument | null | undefined): Editor
 		freeCamWidth: readBounded(legacy?.freeCamWidth, "freeCamWidth", defaults.freeCamWidth),
 		webcamMargin: readBounded(legacy?.webcamMargin, "webcamMargin", defaults.webcamMargin),
 		webcamShadow: readBounded(legacy?.webcamShadow, "webcamShadow", defaults.webcamShadow),
+		webcamBorder: readBounded(legacy?.webcamBorder, "webcamBorder", defaults.webcamBorder),
+		webcamBorderColor: str(legacy?.webcamBorderColor, DEFAULT_EDITOR_SETTINGS.webcamBorderColor),
 		webcamPadLeft: readBounded(legacy?.webcamPadLeft, "webcamPadLeft", defaults.webcamPadLeft),
 		webcamPadRight: readBounded(legacy?.webcamPadRight, "webcamPadRight", defaults.webcamPadRight),
 		webcamPadBottom: readBounded(
@@ -529,6 +545,51 @@ export function getEditorSettings(doc: AxcutDocument | null | undefined): Editor
 		autoFocusAll: bool(legacy?.autoFocusAll, DEFAULT_EDITOR_SETTINGS.autoFocusAll),
 	};
 }
+
+/**
+ * The camera's proportions and rounding as `layoutPreset` draws them for this camera picture: the
+ * settings' own, except that a portrait camera nobody gave a mask keeps its own shape in
+ * picture-in-picture (`resolveWebcamMask`). What the layout, the preview's box, the thumbnails and
+ * the shape picker all read, so they cannot disagree about the box. `camera` is the camera's own
+ * upright picture, uncropped (`webcamBoxSourceSize` with the whole frame), in every caller.
+ */
+export function webcamMaskFor(
+	settings: Pick<
+		EditorSettingsSnapshot,
+		"webcamMaskShape" | "webcamRoundness" | "webcamMaskChosen"
+	>,
+	camera: { width: number; height: number } | null | undefined,
+	layoutPreset: string,
+): { shape: WebcamMask; roundness: number } {
+	return resolveWebcamMask(
+		{
+			shape: settings.webcamMaskShape,
+			roundness: settings.webcamRoundness,
+			chosen: settings.webcamMaskChosen,
+		},
+		camera,
+		layoutPreset,
+	);
+}
+
+/**
+ * The patch for a roundness set by hand. A roundness is a mask somebody set, so when the shape on
+ * show is not the setting's own (a portrait camera's own shape, `webcamMaskFor`) it is stored with
+ * it, and the box does not jump to the factory square under the slider. Anywhere else the shape
+ * on show is the stored one, and only the roundness is written: nothing is pinned that was not
+ * set, a clip's look included (`patchClipLook` keeps a key that differs from the project's).
+ */
+export function webcamRoundnessPatch(
+	settings: Pick<EditorSettingsSnapshot, "webcamMaskShape">,
+	mask: { shape: WebcamMask },
+	roundness: number,
+): EditorSettingsPatch {
+	return {
+		webcamRoundness: roundness,
+		...(mask.shape !== settings.webcamMaskShape ? { webcamMaskShape: mask.shape } : {}),
+	};
+}
+
 export interface EditorSettingsPatch {
 	wallpaper?: string;
 	wallpaperMotion?: WallpaperMotion;
@@ -564,6 +625,8 @@ export interface EditorSettingsPatch {
 	freeCamWidth?: number;
 	webcamMargin?: number;
 	webcamShadow?: number;
+	webcamBorder?: number;
+	webcamBorderColor?: string;
 	webcamPadLeft?: number;
 	webcamPadRight?: number;
 	webcamPadBottom?: number;

@@ -414,6 +414,12 @@ export function normalizeProjectEditor(editor: Partial<ProjectEditorState>): Pro
 								: undefined,
 						annotationGroup:
 							typeof region.annotationGroup === "string" ? region.annotationGroup : undefined,
+						fontFallback:
+							typeof region.fontFallback === "string" && region.fontFallback.length <= 120
+								? region.fontFallback
+								: undefined,
+						keycapToken:
+							typeof region.keycapToken === "string" ? region.keycapToken.slice(0, 16) : undefined,
 						position: {
 							x: clamp(
 								isFiniteNumber(region.position?.x)

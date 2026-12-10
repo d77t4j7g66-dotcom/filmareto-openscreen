@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
+import { DEFAULT_PIP_DATA } from "@/components/video-editor/types";
+import { builtInLook } from "@/lib/ai-edition/looks/catalog";
+import type { Look } from "@/lib/ai-edition/looks/model";
 import type { AxcutAnnotationRegion } from "@/lib/ai-edition/schema";
+import { figureDataSchema } from "@/lib/ai-edition/schema";
 import {
 	convertAnnotationKind,
+	DEFAULT_ARROW_DATA,
 	fitTextBox,
 	fitTextInFrame,
 	type MeasureText,
@@ -125,6 +130,128 @@ describe("measureTextBlock without a canvas", () => {
 		const two = measureTextBlock("ab\nabcd", region().style);
 		expect(two.width).toBe(one.width);
 		expect(two.height).toBe(one.height * 2);
+	});
+});
+
+const FILMARETO = builtInLook("filmareto") as Look;
+
+describe("fitTextBox with a line plate", () => {
+	const plated = (padXEm: number, padYEm: number) =>
+		region({
+			space: "frame",
+			style: {
+				...region().style,
+				fontSize: 40,
+				fx: { linePlate: { color: "#f60", radiusEm: 0.3, padXEm, padYEm, block: true } },
+			},
+		});
+	const PORTRAIT = 9 / 16;
+
+	it("makes room for the plate's own padding, about the same centre", () => {
+		const bare = region({ space: "frame", style: { ...region().style, fontSize: 40 } });
+		const without = fitTextBox(bare, PORTRAIT, measure);
+		const withPlate = fitTextBox(plated(0.5, 0.25), PORTRAIT, measure);
+		expect(withPlate.size.width - without.size.width).toBeCloseTo(
+			(2 * (0.5 - 0.2) * 40) / (PORTRAIT * 10.8),
+			6,
+		);
+		expect(withPlate.size.height - without.size.height).toBeCloseTo(
+			(2 * (0.25 - 0.1) * 40) / 10.8,
+			6,
+		);
+		expect(center(withPlate).x).toBeCloseTo(center(bare).x, 6);
+		expect(center(withPlate).y).toBeCloseTo(center(bare).y, 6);
+	});
+
+	it("fits a region with no fx exactly as before (a pin)", () => {
+		const { size } = fitTextBox(region({ space: "frame" }), WIDE, measure);
+		expect(size.width).toBeCloseTo(((100 + 0.65 * 32) / 1920) * 100, 6);
+		expect(size.height).toBeCloseTo(((40 + 0.325 * 32) / 1080) * 100, 6);
+	});
+
+	it("holds hostile persisted pads to sane numbers", () => {
+		const sane = fitTextBox(plated(0.2, 0.1), PORTRAIT, measure);
+		const maxed = fitTextBox(plated(2, 2), PORTRAIT, measure);
+		for (const bad of [Number.POSITIVE_INFINITY, Number.NaN, "3", null, undefined]) {
+			const box = fitTextBox(plated(bad as number, bad as number), PORTRAIT, measure);
+			expect(box.size).toEqual(sane.size);
+		}
+		for (const big of [1e6, Number.MAX_VALUE]) {
+			const box = fitTextBox(plated(big, big), PORTRAIT, measure);
+			expect(box.size).toEqual(maxed.size);
+			expect(Number.isFinite(box.size.width)).toBe(true);
+			expect(box.size.width).toBeLessThan(100);
+		}
+		const negative = fitTextBox(plated(-5, -5), PORTRAIT, measure);
+		expect(negative.size.width).toBeCloseTo(
+			fitTextBox(plated(0, 0), PORTRAIT, measure).size.width,
+			9,
+		);
+	});
+
+	it("keeps the plate room through a format change", () => {
+		const [again] = refitFrameAnnotations([plated(0.5, 0.25)], WIDE, PORTRAIT, measure);
+		const direct = fitTextInFrame(plated(0.5, 0.25), PORTRAIT, measure);
+		expect(again.size).toEqual(direct.size);
+		expect(widthPx(again, PORTRAIT)).toBeCloseTo(100 + (2 * 0.5 + 0.25) * 40, 4);
+	});
+});
+
+describe("DEFAULT_ARROW_DATA", () => {
+	it("is what the schema gives an arrow with nothing named", () => {
+		expect({ ...DEFAULT_ARROW_DATA }).toEqual(figureDataSchema.unwrap().parse({}));
+	});
+});
+
+describe("convertAnnotationKind with a look", () => {
+	const lookContext = { footage: FOOTAGE, frameAspect: WIDE, measure, look: FILMARETO };
+
+	it("gives a new PiP the look's corner and border", () => {
+		const patch = convertAnnotationKind(region({ space: "frame" }), "pip", lookContext);
+		expect(patch.pipData?.borderColor).toBe("#FF7A1A");
+		expect(patch.pipData?.borderWidth).toBe(0.004);
+		expect(patch.pipData?.source).toEqual(DEFAULT_PIP_DATA.source);
+	});
+
+	it("keeps the plain PiP with no look", () => {
+		const patch = convertAnnotationKind(region({ space: "frame" }), "pip", {
+			...lookContext,
+			look: null,
+		});
+		expect(patch.pipData).toEqual(DEFAULT_PIP_DATA);
+	});
+
+	it("gives a new arrow the look's colour and today's other defaults", () => {
+		const patch = convertAnnotationKind(region({ space: "frame" }), "figure", lookContext);
+		expect(patch.figureData).toEqual({
+			arrowDirection: "right",
+			color: "#FF7A1A",
+			strokeWidth: 4,
+		});
+		const plain = convertAnnotationKind(region({ space: "frame" }), "figure", {
+			...lookContext,
+			look: null,
+		});
+		expect("figureData" in plain).toBe(false);
+	});
+
+	it("keeps parked data through a round trip", () => {
+		const parked = { arrowDirection: "up" as const, color: "#123456", strokeWidth: 9 };
+		const pip = { ...DEFAULT_PIP_DATA, borderColor: "#abcdef" };
+		const arrow = region({ space: "frame", figureData: parked, pipData: pip });
+		expect(convertAnnotationKind(arrow, "pip", lookContext).pipData).toEqual(pip);
+		const text = region({ space: "frame", figureData: parked });
+		expect(convertAnnotationKind(text, "figure", lookContext).figureData).toEqual(parked);
+	});
+
+	it("leaves a blur alone: no data, no tint", () => {
+		const patch = convertAnnotationKind(region({ space: "frame" }), "blur", lookContext);
+		const plain = convertAnnotationKind(region({ space: "frame" }), "blur", {
+			...lookContext,
+			look: null,
+		});
+		expect("blurData" in patch).toBe(false);
+		expect(patch).toEqual(plain);
 	});
 });
 

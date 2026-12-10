@@ -51,7 +51,11 @@
 		"quality": "攝影機畫質",
 		"quality1080p": "1080p",
 		"quality1440p": "1440p",
-		"quality2160p": "4K"
+		"quality2160p": "4K",
+		"rotate": "Rotate camera",
+		"rotateLeft": "Turn left",
+		"rotateRight": "Turn right",
+		"rotationUnsupported": "Rotation is not supported on this system yet."
 	},
 	"cursor": {
 		"name": "可編輯游標",

@@ -1,0 +1,76 @@
+[
+	{
+		"id": "asset_1:w1",
+		"assetId": "asset_1",
+		"startMs": 0,
+		"endMs": 1200,
+		"words": [
+			{
+				"wordId": "w1",
+				"text": "So",
+				"startMs": 0,
+				"endMs": 400,
+				"hidden": false,
+				"endsLineByHisCut": false,
+				"doubt": false
+			},
+			{
+				"wordId": "w2",
+				"text": "today",
+				"startMs": 400,
+				"endMs": 800,
+				"hidden": false,
+				"endsLineByHisCut": false,
+				"doubt": false
+			},
+			{
+				"wordId": "w3",
+				"text": "we",
+				"startMs": 800,
+				"endMs": 1200,
+				"hidden": false,
+				"endsLineByHisCut": false,
+				"doubt": false
+			}
+		],
+		"hiddenWords": [],
+		"readOnly": false
+	},
+	{
+		"id": "asset_1:w4",
+		"assetId": "asset_1",
+		"startMs": 1200,
+		"endMs": 3400,
+		"words": [
+			{
+				"wordId": "w4",
+				"text": "record",
+				"startMs": 1200,
+				"endMs": 1600,
+				"hidden": false,
+				"endsLineByHisCut": false,
+				"doubt": false
+			},
+			{
+				"wordId": "w5",
+				"text": "the",
+				"startMs": 1600,
+				"endMs": 2000,
+				"hidden": false,
+				"endsLineByHisCut": false,
+				"doubt": false
+			},
+			{
+				"wordId": "w6",
+				"text": "screen.",
+				"startMs": 2000,
+				"endMs": 2400,
+				"hidden": false,
+				"endsLineByHisCut": false,
+				"doubt": false
+			}
+		],
+		"hiddenWords": [],
+		"readOnly": false
+	}
+]

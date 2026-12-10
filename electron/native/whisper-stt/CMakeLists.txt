@@ -197,6 +197,23 @@ if(WIN32)
   set_target_properties(whisper-stt-server PROPERTIES WIN32_EXECUTABLE OFF)
 endif()
 
+# Unit test for the DTW alignment-heads selection (src/dtw_preset.h). Off by
+# default, so it never touches a shipped build:
+#   cmake -S electron/native/whisper-stt -B <dir> -DOSC_BUILD_TESTS=ON
+#   cmake --build <dir> --target dtw-preset-test && ctest --test-dir <dir>
+# It needs only whisper.h's enum, so nothing is linked against whisper or ggml.
+option(OSC_BUILD_TESTS "Build the helper's unit tests (dtw-preset-test)" OFF)
+if(OSC_BUILD_TESTS)
+  enable_testing()
+  add_executable(dtw-preset-test tests/dtw_preset_test.cpp)
+  target_include_directories(dtw-preset-test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${whisper_SOURCE_DIR}/include
+    ${whisper_SOURCE_DIR}/ggml/include
+  )
+  add_test(NAME dtw-preset-test COMMAND dtw-preset-test)
+endif()
+
 # ponytail: whisper.cpp's `vulkan-shaders-gen` sub-project (only built when
 # OSC_ENABLE_VULKAN=ON) can hit Windows MAX_PATH on deep build trees because
 # its inner CMake invocation looks for `ninja` in the wrong place. The helper

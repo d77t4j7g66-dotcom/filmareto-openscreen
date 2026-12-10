@@ -7,8 +7,10 @@
 
 import { transcribeSourceFileToSegments } from "@/lib/captioning";
 import type { SttRendererStatus } from "@/lib/captioning/transcribe";
+import { transcriptionPrompt } from "../captions/scriptMatch";
 import type { AxcutDocument, AxcutTranscript } from "../schema";
 import { transcriptFromSegments } from "../transcription/fromStt";
+import { VOCABULARY_MAX_CHARS } from "./transcript";
 
 /**
  * What the caller can show while a transcription runs. `completedSec` /
@@ -58,8 +60,10 @@ export async function transcribeAsset(
 	// so the stored transcript reflects reality, not the input option.
 	const forcedLanguage =
 		options.language && options.language !== "auto" ? options.language : undefined;
-	// The project's names and terms ride along on every run, background or manual.
-	const prompt = document.project.vocabulary;
+	// The project's names and terms ride along on every run, background or manual: its own list,
+	// the key words of the caption box and the English words of the script. The box never
+	// overwrites `project.vocabulary`; it only adds to what is sent.
+	const prompt = transcriptionPrompt(document, VOCABULARY_MAX_CHARS);
 
 	// Forward the main process's per-chunk progress. Without this the status
 	// callback only ever fired the two coarse phases above, so a 30-minute

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useNativeCameraClaimed } from "./useNativeCameraClaimed";
-import { webcamVideoConstraints } from "./webcamCaptureTarget";
+import { fitPortraitCamera, webcamVideoConstraints } from "./webcamCaptureTarget";
 
 export interface CameraPreviewStreamOptions {
 	enabled: boolean;
@@ -42,7 +42,10 @@ export function useCameraPreviewStream({ enabled: wanted, deviceId }: CameraPrev
 				video: webcamVideoConstraints(deviceId, "1080p"),
 				audio: false,
 			})
-			.then((s) => {
+			.then(async (s) => {
+				// A camera that only delivers portrait frames is asked again for its upright size;
+				// a landscape one is left as it opened (`fitPortraitCamera`).
+				if (!cancelled) await fitPortraitCamera(s, "1080p");
 				if (cancelled) {
 					s.getTracks().forEach((track) => track.stop());
 					return;

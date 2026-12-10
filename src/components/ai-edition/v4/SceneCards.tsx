@@ -3,12 +3,14 @@ import { useMemo, useState } from "react";
 import { toast } from "sonner";
 import { toFileUrl } from "@/components/video-editor/projectPersistence";
 import { useScopedT } from "@/contexts/I18nContext";
+import { rotationOfPicture } from "@/lib/ai-edition/document/cameraRotation";
 import { createId } from "@/lib/ai-edition/document/ids";
 import { scenesOf } from "@/lib/ai-edition/document/script";
 import { placeSceneTake } from "@/lib/ai-edition/document/timeline";
 import type { AxcutClip } from "@/lib/ai-edition/schema";
 import { useProjectStore } from "@/lib/ai-edition/store/projectStore";
 import { type ClipTake, clipTakes } from "@/lib/ai-edition/timeline/takeSegments";
+import { TurnedVideo } from "../TurnedVideo";
 import styles from "./EditorShellV4.module.css";
 
 function formatLength(sec: number) {
@@ -30,9 +32,10 @@ function TakeThumb({
 	shown: boolean;
 	onShow: () => void;
 }) {
-	const path = useProjectStore(
-		(s) => s.document?.assets.find((a) => a.id === (take.assetId ?? clip.assetId))?.originalPath,
+	const asset = useProjectStore((s) =>
+		s.document?.assets.find((a) => a.id === (take.assetId ?? clip.assetId)),
 	);
+	const path = asset?.originalPath;
 	return (
 		<button
 			type="button"
@@ -42,7 +45,9 @@ function TakeThumb({
 			onClick={onShow}
 		>
 			{path ? (
-				<video
+				<TurnedVideo
+					// A take that is its own camera may be turned: its frame is upright.
+					rotation={asset ? rotationOfPicture(asset, "main") : 0}
 					src={`${toFileUrl(path)}#t=${(take.sourceStartSec + 0.4).toFixed(2)}`}
 					preload="metadata"
 					muted

@@ -18,7 +18,13 @@ import { ChatAnthropic } from "@langchain/anthropic";
 import type { StructuredToolInterface } from "@langchain/core/tools";
 import { ChatOpenAI } from "@langchain/openai";
 import { describe, expect, it } from "vitest";
+import { z } from "zod";
 import { AUDIO_FADE_MAX_MS } from "../../../src/lib/ai-edition/document/audioTracks";
+import { builtInLook } from "../../../src/lib/ai-edition/looks/catalog";
+import { myLookFrom } from "../../../src/lib/ai-edition/looks/mine";
+import type { Look } from "../../../src/lib/ai-edition/looks/model";
+import { withLook } from "../../../src/lib/ai-edition/looks/project";
+import { readProjectLook } from "../../../src/lib/ai-edition/looks/read";
 import {
 	type AxcutDocument,
 	createEmptyDocument,
@@ -105,17 +111,33 @@ const ARGS: Record<string, unknown> = {
 	removeClip: { clipId: "clip_1" },
 	setAspectRatio: { aspectRatio: "16:9" },
 	setEditorSettings: { padding: 30 },
+	// The fixture's asset has no camera file: a refusal that names it.
+	setCameraRotation: { assetId: "asset_1", rotation: 90 },
 	getCaptions: {},
-	setCaptionSettings: { enabled: true, style: "bold" },
-	getCaptionTranslationUnits: { language: "fr" },
-	putCaptionTranslation: {
-		language: "fr",
-		assetId: "asset_1",
-		units: [{ id: "u:seg_1", text: "Bonjour" }],
-	},
-	// The fixture has no translation layer, so this one is refused.
-	removeCaptionTranslation: { language: "fr" },
+	setCaptionSettings: { enabled: true },
 	setVocabulary: { vocabulary: "OpenScreen, Whisper" },
+	// Each of these lands on its WRITE branch on the fixture's one word, except
+	// matchCaptionScript: the fixture has no script, so that one is the refusal.
+	cutCaptionLine: { assetId: "asset_1", wordId: "word_1" },
+	joinCaptionLines: { assetId: "asset_1", fromWordId: "word_1", toWordId: "word_1" },
+	hideCaptionWords: { assetId: "asset_1", wordIds: ["word_1"], hidden: true },
+	fixCaptionWords: { assetId: "asset_1", wordIds: ["word_1"], text: "Hullo" },
+	matchCaptionScript: {},
+	setCaptionScript: { text: "Hello there" },
+	// The fixture has no look, so this is the refusal that says to choose one.
+	saveCaptionLook: { name: "Launch" },
+	// The fixture has no look, so both land on a refusal or a no-op.
+	setCaptionEmphasis: { assetId: "asset_1", fromWordId: "word_1" },
+	removeCaptionEmphasis: { assetId: "asset_1", entryId: "e1" },
+	// No look: the first is refused. The second is refused too, as keeping needs a look.
+	suggestCaptionEmphasis: {},
+	keepCaptionEmphasis: {},
+	// No look on the fixture: each lands on its refusal, or (the list) on the note.
+	setCaptionGraphic: { assetId: "asset_1", fromWordId: "word_1", kind: "pill" },
+	removeCaptionGraphic: { assetId: "asset_1", entryId: "sg_1" },
+	listCaptionGraphics: {},
+	setCaptionsUp: { assetId: "asset_1", fromWordId: "word_1" },
+	applyLookToGraphics: {},
 };
 
 /** ponytail: the fixture starts from a FIXED instant. `createEmptyDocument` reads
@@ -161,6 +183,20 @@ function fixtureDocument(): AxcutDocument {
 					},
 				],
 				words: [{ id: "word_1", segmentId: "seg_1", startSec: 0, endSec: 5, text: "Hello" }],
+				// One kept emphasis, so removeCaptionEmphasis lands on its WRITE branch in the table below.
+				emphasis: [
+					{ id: "e1", fromWordId: "word_1", toWordId: "word_1", kind: "wide", suggested: false },
+				],
+				// One graphic, so removeCaptionGraphic lands on its WRITE branch in the table below.
+				graphics: [
+					{
+						id: "sg_1",
+						fromWordId: "word_1",
+						toWordId: "word_1",
+						kind: "pill",
+						fields: { text: "Hello" },
+					},
+				],
 			},
 		],
 		timeline: {
@@ -436,8 +472,144 @@ describe("one description of the tools, not two", () => {
 			"getCursorTrack",
 			"getEffect",
 			"getCaptions",
-			"getCaptionTranslationUnits",
+			"listCaptionGraphics",
 		]);
+	});
+});
+
+describe("what the descriptions say about the caption line tools", () => {
+	it("tells the model fixCaptionWords compares exactly and never cuts video", () => {
+		const text = TOOL_DESCRIPTIONS.fixCaptionWords;
+		expect(text).toMatch(/exactly/i);
+		expect(text).toMatch(/case/);
+		expect(text).toMatch(/tonos/);
+		expect(text).toMatch(/never cuts/i);
+		expect(text).toMatch(/timing/);
+		// An empty text hides the words, and the transcript's own word is what to correct.
+		expect(text).toMatch(/empty/i);
+		expect(text).toMatch(/transcript's own/);
+	});
+
+	it("states the limits of their arguments, one clause each", () => {
+		for (const name of [
+			"cutCaptionLine",
+			"joinCaptionLines",
+			"hideCaptionWords",
+			"fixCaptionWords",
+			"setCaptionEmphasis",
+			"removeCaptionEmphasis",
+			"keepCaptionEmphasis",
+			"setCaptionGraphic",
+			"removeCaptionGraphic",
+			"setCaptionsUp",
+		]) {
+			expect(TOOL_DESCRIPTIONS[name], name).toMatch(/at most 128 characters/);
+		}
+		expect(TOOL_DESCRIPTIONS.hideCaptionWords).toMatch(/at most 500/);
+		expect(TOOL_DESCRIPTIONS.fixCaptionWords).toMatch(/at most 500/);
+		expect(TOOL_DESCRIPTIONS.fixCaptionWords).toMatch(/at most 2000 characters/);
+		expect(TOOL_DESCRIPTIONS.setCaptionScript).toMatch(/at most 30000 characters/);
+	});
+
+	it("tells the model what setCaptionSettings takes for the look's emphasis", () => {
+		expect(TOOL_DESCRIPTIONS.setCaptionSettings).toMatch(/emphasisKinds/);
+		expect(TOOL_DESCRIPTIONS.setCaptionSettings).toMatch(/emphasisColor/);
+		expect(TOOL_DESCRIPTIONS.setCaptionSettings).toMatch(/choices\.emphasisPacks/);
+	});
+
+	it("sets the contrast with the tools they are not", () => {
+		expect(TOOL_DESCRIPTIONS.hideCaptionWords).toMatch(/removeWords/);
+		expect(TOOL_DESCRIPTIONS.fixCaptionWords).toMatch(/setWordText/);
+		expect(TOOL_DESCRIPTIONS.joinCaptionLines).toMatch(/line of its own/);
+		// Its `alone` option, and what each value does.
+		expect(TOOL_DESCRIPTIONS.joinCaptionLines).toMatch(/alone/);
+		expect(TOOL_DESCRIPTIONS.joinCaptionLines).toMatch(/Keep on one line/);
+		expect(TOOL_DESCRIPTIONS.joinCaptionLines).toMatch(/Join with the next line/);
+		expect(TOOL_DESCRIPTIONS.matchCaptionScript).toMatch(/corrected/);
+		// What the script box reads as script and as key words.
+		expect(TOOL_DESCRIPTIONS.setCaptionScript).toMatch(/key words/i);
+	});
+
+	it("tells the model getCaptions' graphics, up and choices.graphics", () => {
+		const text = TOOL_DESCRIPTIONS.getCaptions;
+		expect(text).toMatch(/`graphics` \(\{ id, kind, fromWordId, toWordId, drawn \}\)/);
+		expect(text).toMatch(/stored but not drawn/);
+		expect(text).toMatch(/`up: true`/);
+		expect(text).toMatch(/choices\.graphics is \{ kinds/);
+		expect(text).toMatch(/rowsMax/);
+		expect(text).toMatch(/step aside/);
+	});
+
+	it("lets Claude override a graphic's text with the fields instead of forbidding typed text", () => {
+		expect(SYSTEM_PROMPT).not.toMatch(/Claude never types caption text/);
+		expect(SYSTEM_PROMPT).toMatch(/text defaults to the spoken words; override it with the fields/);
+	});
+
+	it("tells the model what getCaptions' lines and doubt are, and what they leave out", () => {
+		const text = TOOL_DESCRIPTIONS.getCaptions;
+		expect(text).toMatch(/lines/);
+		expect(text).toMatch(/doubt/);
+		expect(text).toMatch(/confidence/);
+		expect(text).toMatch(/spell/i);
+		expect(text).toMatch(/fromSec/);
+		expect(text).toMatch(/300/);
+		expect(text).toMatch(/nextFromSec/);
+		// The note that says why `lines` is empty, and no mention of a translation to show.
+		expect(text).toMatch(/linesNote/);
+	});
+
+	it("tells the model the line settings setCaptionSettings takes, and that they move the project to the plugin rules", () => {
+		expect(TOOL_DESCRIPTIONS.setCaptionSettings).toMatch(/maxCharsPerLine/);
+		expect(TOOL_DESCRIPTIONS.setCaptionSettings).toMatch(/keepPunctuation/);
+		expect(TOOL_DESCRIPTIONS.setCaptionSettings).toMatch(/breakAtPunctuation/);
+		expect(TOOL_DESCRIPTIONS.setCaptionSettings).toMatch(/lineRules/);
+	});
+});
+
+describe("what the agent guidance says about the caption line tools", () => {
+	const LINE_TOOLS = [
+		"cutCaptionLine",
+		"joinCaptionLines",
+		"hideCaptionWords",
+		"fixCaptionWords",
+		"matchCaptionScript",
+		"setCaptionScript",
+		"setCaptionEmphasis",
+		"removeCaptionEmphasis",
+		"suggestCaptionEmphasis",
+		"keepCaptionEmphasis",
+		"setCaptionGraphic",
+		"removeCaptionGraphic",
+		"listCaptionGraphics",
+		"setCaptionsUp",
+		"applyLookToGraphics",
+	];
+
+	/** The sentences of the prompt that name a tool. */
+	const sentencesNaming = (name: string) =>
+		SYSTEM_PROMPT.split(/(?<=[.:;])\s+/).filter((sentence) => sentence.includes(name));
+
+	it("names each line tool once in the caption guidance, in a sentence of its own", () => {
+		for (const name of LINE_TOOLS) {
+			expect(sentencesNaming(name).length, name).toBeGreaterThan(0);
+		}
+		expect(SYSTEM_PROMPT).toMatch(
+			/fixCaptionWords[^.]*corrects the transcript text[^.]*exact[^.]*never cuts video/,
+		);
+	});
+
+	it("says getCaptions' lines show what plays and what its doubt marks", () => {
+		expect(SYSTEM_PROMPT).toMatch(/getCaptions[^.]*`?lines`?[^.]*what plays/);
+		expect(SYSTEM_PROMPT).toMatch(/`?doubt`?[^.]*low-confidence[^.]*script/);
+	});
+
+	it("keeps them off the model's turn when edits are off, by name", () => {
+		const prompt = buildSystemPrompt({ editsAllowed: false });
+		const block = prompt.slice(SYSTEM_PROMPT.length);
+		// The read-only list is not a write: it is not in the refused list.
+		for (const name of LINE_TOOLS.filter((tool) => tool !== "listCaptionGraphics")) {
+			expect(block, name).toContain(name);
+		}
 	});
 });
 
@@ -513,6 +685,42 @@ describe("the prompt when the user has turned project edits off", () => {
 		const mcp = buildSystemPrompt({ editsAllowed: false, editsSetting: "'MCP edits' over there" });
 		expect(mcp).toContain("'MCP edits' over there");
 		expect(mcp).not.toContain("Agent edits");
+	});
+});
+
+describe("the translation tools are gone from what the agent is told", () => {
+	const REMOVED = [
+		"getCaptionTranslationUnits",
+		"putCaptionTranslation",
+		"removeCaptionTranslation",
+	];
+
+	it("the system prompt names none of them, with edits on or off", () => {
+		for (const prompt of [
+			buildSystemPrompt({ editsAllowed: true }),
+			buildSystemPrompt({ editsAllowed: false }),
+		]) {
+			for (const name of REMOVED) expect(prompt).not.toContain(name);
+		}
+		expect(SYSTEM_PROMPT).not.toMatch(/another language/i);
+	});
+
+	it("no tool is described, built or executed under those names", () => {
+		const { sink } = recordingSink();
+		const built = buildTools({ current: fixtureDocument() }, sink, true).map((t) => t.name);
+		for (const name of REMOVED) {
+			expect(Object.keys(TOOL_DESCRIPTIONS)).not.toContain(name);
+			expect(built).not.toContain(name);
+			expect(OPENSCREEN_TOOLS).not.toContain(name);
+			expect(isMutatingTool(name)).toBe(false);
+		}
+	});
+
+	it("no description of a tool that is left mentions a translation or a language to show", () => {
+		for (const name of ["getCaptions", "setCaptionSettings"]) {
+			expect(TOOL_DESCRIPTIONS[name], name).not.toMatch(/translat/i);
+			expect(TOOL_DESCRIPTIONS[name], name).not.toMatch(/`language`/);
+		}
 	});
 });
 
@@ -911,5 +1119,331 @@ describe("an effect's code is checked off the main thread, before the executor r
 		);
 		await runDocumentTool(fixtureDocument(), "addTrim", { startSec: 1, endSec: 2 }, true, runtime);
 		expect(asked).toEqual([]);
+	});
+});
+
+// ─── Looks, for Claude: the own-looks runtime ──────────────────────────────
+
+describe("saveCaptionLook through runDocumentTool, with a fake own-looks store", () => {
+	const neon = (): Look => {
+		const look = builtInLook("neon");
+		if (!look) throw new Error("no neon");
+		return look;
+	};
+	const looked = () => withLook(fixtureDocument(), neon());
+
+	/** A store in memory that keeps what `LooksStore` keeps: a list, replaced by id. */
+	function fakeLooks(initial: Look[] = []) {
+		let stored = [...initial];
+		const calls = { list: 0, save: [] as Look[] };
+		const runtime = {
+			list: async () => {
+				calls.list += 1;
+				return [...stored];
+			},
+			save: async (look: Look) => {
+				calls.save.push(look);
+				const at = stored.findIndex((other) => other.id === look.id);
+				stored =
+					at === -1 ? [...stored, look] : stored.map((other, i) => (i === at ? look : other));
+				return [...stored];
+			},
+		};
+		return { runtime, calls, stored: () => stored };
+	}
+
+	it("saves the project's look once, as an own look under the name, and leaves the document alone", async () => {
+		const { runtime, calls } = fakeLooks();
+		const result = await runDocumentTool(looked(), "saveCaptionLook", { name: "Launch" }, true, {
+			looks: runtime,
+		});
+		expect(result.ok).toBe(true);
+		expect(result.document).toBeUndefined();
+		expect(calls.save).toHaveLength(1);
+		expect(calls.save[0]).toMatchObject({ source: "mine", name: "Launch" });
+		expect(calls.save[0].id).toMatch(/^mine_[0-9a-f]{8}$/);
+		expect(JSON.parse(result.resultJson)).toEqual({
+			saved: calls.save[0].id,
+			name: "Launch",
+			replaced: false,
+		});
+		expect(result.summary).toMatch(/Launch/);
+	});
+
+	it("replaces under the same name in another case: the id is reused", async () => {
+		const { runtime, calls, stored } = fakeLooks();
+		await runDocumentTool(looked(), "saveCaptionLook", { name: "Launch" }, true, {
+			looks: runtime,
+		});
+		const again = await runDocumentTool(looked(), "saveCaptionLook", { name: "LAUNCH" }, true, {
+			looks: runtime,
+		});
+		expect(calls.save).toHaveLength(2);
+		expect(calls.save[1].id).toBe(calls.save[0].id);
+		expect(JSON.parse(again.resultJson)).toMatchObject({ replaced: true, name: "LAUNCH" });
+		expect(stored()).toHaveLength(1);
+	});
+
+	it("reports the id the store kept, when it replaced a look of that name saved under another id", async () => {
+		// A pane saved the same name a moment after the list was read: the store keeps its id.
+		const first = myLookFrom(neon(), "Launch", [], () => "mine_00000001");
+		const adopting = {
+			list: async () => [] as Look[],
+			save: async (look: Look) => [{ ...look, id: first.id }],
+		};
+		const result = await runDocumentTool(looked(), "saveCaptionLook", { name: "launch" }, true, {
+			looks: adopting,
+		});
+		expect(result.ok).toBe(true);
+		expect(JSON.parse(result.resultJson)).toMatchObject({
+			saved: "mine_00000001",
+			replaced: true,
+		});
+	});
+
+	it("is refused, and nothing is saved, when the project has no look", async () => {
+		const { runtime, calls } = fakeLooks();
+		const result = await runDocumentTool(
+			fixtureDocument(),
+			"saveCaptionLook",
+			{ name: "Launch" },
+			true,
+			{
+				looks: runtime,
+			},
+		);
+		expect(result.ok).toBe(false);
+		expect(result.resultJson).toContain("Choose a look first");
+		expect(calls.save).toEqual([]);
+	});
+
+	it("answers the consent refusal while edits are off, and saves nothing", async () => {
+		const { runtime, calls } = fakeLooks();
+		const result = await runDocumentTool(looked(), "saveCaptionLook", { name: "Launch" }, false, {
+			looks: runtime,
+		});
+		expect(result.ok).toBe(false);
+		expect(JSON.parse(result.resultJson).code).toBe("consent_required");
+		expect(calls.save).toEqual([]);
+		// No read of the file for a call that is refused.
+		expect(calls.list).toBe(0);
+	});
+
+	it("answers a failure when there is no store here, and says nothing was saved", async () => {
+		const result = await runDocumentTool(looked(), "saveCaptionLook", { name: "Launch" }, true, {});
+		expect(result.ok).toBe(false);
+		expect(result.summary).toBeUndefined();
+		expect(JSON.parse(result.resultJson).error).toMatch(/not saved/i);
+	});
+
+	it("answers a failure when the save fails, without the path the disk error carries", async () => {
+		const { runtime } = fakeLooks();
+		const failing = {
+			...runtime,
+			save: async () => {
+				throw Object.assign(new Error("EACCES: permission denied, open '/Users/me/looks.json'"), {
+					code: "EACCES",
+				});
+			},
+		};
+		const result = await runDocumentTool(looked(), "saveCaptionLook", { name: "Launch" }, true, {
+			looks: failing,
+		});
+		expect(result.ok).toBe(false);
+		expect(result.summary).toBeUndefined();
+		expect(result.resultJson).toContain("EACCES");
+		expect(result.resultJson).not.toContain("/Users");
+	});
+
+	it("says what the store refused in its own words, with one full stop", async () => {
+		const { runtime } = fakeLooks();
+		const full = {
+			...runtime,
+			save: async () => {
+				throw Object.assign(new Error("There is room for 200 own looks."), {
+					name: "LooksStoreError",
+				});
+			},
+		};
+		const result = await runDocumentTool(looked(), "saveCaptionLook", { name: "Launch" }, true, {
+			looks: full,
+		});
+		expect(JSON.parse(result.resultJson).error).toBe(
+			"The look was not saved: There is room for 200 own looks.",
+		);
+	});
+
+	it("does not hand a side effect on, once it has been performed", async () => {
+		const { runtime } = fakeLooks();
+		const result = await runDocumentTool(looked(), "saveCaptionLook", { name: "Launch" }, true, {
+			looks: runtime,
+		});
+		expect(result.sideEffect).toBeUndefined();
+	});
+
+	it("reads the own looks only for the three tools that name them", async () => {
+		const { runtime, calls } = fakeLooks();
+		await runDocumentTool(fixtureDocument(), "getCurrentDocument", {}, true, { looks: runtime });
+		await runDocumentTool(fixtureDocument(), "addTrim", { startSec: 1, endSec: 2 }, true, {
+			looks: runtime,
+		});
+		expect(calls.list).toBe(0);
+		for (const name of ["getCaptions", "setCaptionSettings", "saveCaptionLook"]) {
+			await runDocumentTool(fixtureDocument(), name, ARGS[name] ?? {}, true, { looks: runtime });
+		}
+		expect(calls.list).toBe(3);
+	});
+
+	it("lists the owner's looks in getCaptions, and takes one by its id in setCaptionSettings", async () => {
+		const own = myLookFrom(neon(), "My neon", [], () => "mine_ab12cd34");
+		const { runtime } = fakeLooks([own]);
+		const read = await runDocumentTool(fixtureDocument(), "getCaptions", {}, true, {
+			looks: runtime,
+		});
+		const ids = (JSON.parse(read.resultJson).choices.looks as Array<{ id: string }>).map(
+			(l) => l.id,
+		);
+		expect(ids).toEqual(["filmareto", "plain", "editorial", "neon", "tutorial", "mine_ab12cd34"]);
+		const set = await runDocumentTool(
+			fixtureDocument(),
+			"setCaptionSettings",
+			{ look: "mine_ab12cd34" },
+			true,
+			{ looks: runtime },
+		);
+		expect(set.ok).toBe(true);
+		expect(readProjectLook(set.document)?.id).toBe("mine_ab12cd34");
+	});
+
+	it("catches a list that rejects: getCaptions still answers, and says it could not read them", async () => {
+		const { runtime } = fakeLooks();
+		const broken = {
+			...runtime,
+			list: async () => {
+				throw Object.assign(new Error("EISDIR: illegal operation, read '/Users/me/looks.json'"), {
+					code: "EISDIR",
+				});
+			},
+		};
+		const read = await runDocumentTool(fixtureDocument(), "getCaptions", {}, true, {
+			looks: broken,
+		});
+		expect(read.ok).toBe(true);
+		const payload = JSON.parse(read.resultJson);
+		expect(payload.choices.looks).toHaveLength(5);
+		expect(payload.ownLooksNote).toContain("EISDIR");
+		expect(read.resultJson).not.toContain("/Users");
+	});
+
+	it("refuses to save, and does not call save, when the list rejects", async () => {
+		const { runtime, calls } = fakeLooks();
+		const broken = {
+			...runtime,
+			list: async () => {
+				throw new Error("boom");
+			},
+		};
+		const result = await runDocumentTool(looked(), "saveCaptionLook", { name: "Launch" }, true, {
+			looks: broken,
+		});
+		expect(result.ok).toBe(false);
+		expect(calls.save).toEqual([]);
+	});
+
+	it("goes through the tool the model is handed, and the sink announces it with its summary", async () => {
+		const { runtime, calls } = fakeLooks();
+		const { sink, events } = recordingSink();
+		const holder = { current: looked() };
+		const tools: BuiltTool[] = buildTools(holder, sink, true, { looks: runtime });
+		const tool = tools.find((t) => t.name === "saveCaptionLook");
+		if (!tool) throw new Error("saveCaptionLook is not built");
+		const answer = JSON.parse(String(await tool.invoke({ name: "Launch" })));
+		expect(answer.saved).toBe(calls.save[0].id);
+		expect(events.at(-1)).toMatchObject({ kind: "toolEnd", name: "saveCaptionLook", ok: true });
+		expect(events.at(-1)?.summary).toMatch(/Launch/);
+	});
+});
+
+describe("a stale style or language argument, through the tool the model is handed", () => {
+	// The tool is wrapped by LangChain, which parses the arguments with the schema first: a schema
+	// that strips `style` and `language` would hide them from the executor, which names them under
+	// `ignored`. The call that reaches it must still carry them.
+	it("is named under ignored by the in-app agent's setCaptionSettings", async () => {
+		const { tools } = toolsFor(fixtureDocument());
+		const tool = tools.find((t) => t.name === "setCaptionSettings");
+		if (!tool) throw new Error("setCaptionSettings is not built");
+		const result = JSON.parse(
+			String(await tool.invoke({ enabled: true, style: "tiktok", language: "fr" })),
+		) as Record<string, unknown>;
+
+		expect(result.ignored).toEqual(["style", "language"]);
+		expect(result.ignoredNote).toMatch(/style was removed: choose a look with look/);
+		expect(result.ignoredNote).toMatch(/language was removed: translation is gone/);
+	});
+
+	it("still hands the model a schema with neither of them, and none that refuses an extra argument", () => {
+		const tool = toolsFor(fixtureDocument()).tools.find((t) => t.name === "setCaptionSettings");
+		const schema = z.toJSONSchema(tool?.schema as z.ZodType, { io: "input" }) as {
+			properties: Record<string, unknown>;
+			additionalProperties?: unknown;
+		};
+		expect(Object.keys(schema.properties)).not.toContain("style");
+		expect(Object.keys(schema.properties)).not.toContain("language");
+		expect(schema.additionalProperties).not.toBe(false);
+	});
+});
+
+describe("what the model reads about looks", () => {
+	it("setCaptionSettings: a look, then a plate, then the fields, which Customize the look", () => {
+		const text = TOOL_DESCRIPTIONS.setCaptionSettings;
+		expect(text).toMatch(/`look`/);
+		expect(text).toMatch(/choices\.looks/);
+		expect(text).toMatch(/Customize/);
+		expect(text).toMatch(/Greek/);
+		// The maximum is kept on a look; only the minimum is not.
+		expect(text).toMatch(/keeps no minimum/);
+		expect(text).not.toMatch(/9:16/);
+		// The machine that runs OpenScreen, not "this Mac": the app also runs on Windows and Linux.
+		expect(text).toMatch(/installed on the machine that runs OpenScreen/);
+		expect(text).not.toMatch(/installed on this Mac/);
+		expect(text).toMatch(/Lora/);
+		expect(text).not.toMatch(/`style`/);
+	});
+
+	it("getCaptions: the look, the old style, and the choices", () => {
+		const text = TOOL_DESCRIPTIONS.getCaptions;
+		expect(text).toMatch(/`look`/);
+		expect(text).toMatch(/legacyStyle/);
+		expect(text).toMatch(/choices\.looks/);
+		expect(text).toMatch(/choices\.fonts/);
+	});
+
+	it("saveCaptionLook: keeps the project's look under a name for later projects", () => {
+		const text = TOOL_DESCRIPTIONS.saveCaptionLook;
+		expect(text).toMatch(/later projects/);
+		// An own look is not in the project: neither a checkpoint nor undo takes a save back.
+		expect(text).toMatch(/restoreCheckpoint/);
+		expect(text).toMatch(/undo/);
+		expect(text).toMatch(/Choose a look first|needs a look/i);
+		expect(text).toMatch(/choices\.looks/);
+	});
+
+	it("the system prompt says how to keep a look, with edits on or off", () => {
+		for (const prompt of [
+			buildSystemPrompt({ editsAllowed: true }),
+			buildSystemPrompt({ editsAllowed: false }),
+		]) {
+			expect(prompt).toContain(
+				"To keep this project's look for later projects, use saveCaptionLook with a name.",
+			);
+		}
+		expect(SYSTEM_PROMPT).toMatch(/setCaptionSettings[^.]*look/);
+	});
+
+	it("the consent block names saveCaptionLook among the writes it refuses", () => {
+		const off = buildSystemPrompt({ editsAllowed: false });
+		expect(off.slice(off.indexOf("PROJECT EDITS ARE CURRENTLY DISABLED"))).toContain(
+			"saveCaptionLook",
+		);
 	});
 });

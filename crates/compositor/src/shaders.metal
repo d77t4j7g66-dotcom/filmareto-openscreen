@@ -63,7 +63,7 @@ struct Layer
     float4 src_prev;  // src à la frame précédente (flou de mouvement par vélocité) ; mode 15 : hotspot, lacet ; mode 17 : marges du corps (unités du modèle)
     float4 dst_prev;  // dst à la frame précédente ; modes 13 et 15 : rect de clip ; mode 17 : angle du socle, rayon et recouvrement de l'ouverture, pénombre de l'ombre
     float4 mb;        // mb.x = nombre de taps de motion blur (1 = désactivé) ; modes 15 et 17 : demi-taille du plan, translation ; mode 18 : .z = 1 si le plan est incliné, .w = 1 si son warp est projectif
-    float4 trail_a;   // mode 8 : coins TL, TR du plan à la frame précédente (px locaux, comme fx) ; mode 18 incliné : en fractions de sortie
+    float4 trail_a;   // mode 8 : coins TL, TR du plan à la frame précédente (px locaux, comme fx) ; mode 18 incliné : en fractions de sortie ; mode 0 avec un effet d'arrière-plan : où la frame se place dans l'entrée du modèle de segmentation (x, y, w, h en 0..1 ; 0 = elle la remplit)
     float4 trail_b;   // mode 8 : coins BR, BL du plan à la frame précédente (comme src_prev) ; mode 18 incliné : en fractions de sortie
     float4 trail_mb;  // mode 8 : x = taps, y = force du flou de mouvement (ceux du mode 0) ; 0 ailleurs
 };
@@ -3971,6 +3971,23 @@ fragment float4 ps_main(VSOut i [[stage_in]],
         if (effect > 0.5)
         {
             float2 mask_uv = uv_now / max(layer.fx.xy, float2(1e-6));
+            // trail_a = where the frame sits inside the model's input (x, y, w, h, 0..1); all zero
+            // = it fills it, and the lookup above is the whole story (every landscape camera).
+            // The remap is `ModelInputRect::mask_uv` in segmentation.rs. The clamp keeps the
+            // bilinear taps inside the placed rect: the bars around a pillarboxed picture are
+            // background, and a tap at the picture's side edge would borrow half a texel of them
+            // and fade a person who touches it. The sampler's own clamp_to_edge does this at the
+            // input's edge for a frame that fills it, which is why that case needs none. Half a
+            // texel in is the centre of the first and last covered texel only because
+            // `model_input_rect` puts the rect's edges on whole texels, and it keeps the rect at
+            // least a few columns wide, so the clamp's minimum is never above its maximum.
+            if (layer.trail_a.z > 0.0)
+            {
+                float2 half_texel = 0.5 / float2(texMask.get_width(), texMask.get_height());
+                mask_uv = clamp(layer.trail_a.xy + mask_uv * layer.trail_a.zw,
+                                layer.trail_a.xy + half_texel,
+                                layer.trail_a.xy + layer.trail_a.zw - half_texel);
+            }
             float person = saturate(texMask.sample(samp, mask_uv).r);
             if (effect > 2.5)
             {

@@ -91,6 +91,29 @@ describe("loadDocumentProject", () => {
 		expect(project.durationMs).toBe(4000);
 	});
 
+	it("reports a turned take's size as the picture shows it, whether stored or probed", async () => {
+		// A camera-only take filmed on its side: the stored size is already the upright picture.
+		const stored = savedDocument();
+		stored.assets = (stored.assets as Record<string, unknown>[]).map((asset) => ({
+			...asset,
+			video: { codec: "hevc", fps: 30, width: 1080, height: 1920, rotation: 90 },
+		}));
+		const known = await loadDocumentProject(stored, noProbe);
+		expect(known.sourceDims).toEqual({ width: 1080, height: 1920 });
+
+		// Not probed yet: the probe reads the FILE (1920x1080), which the turn makes 1080x1920.
+		const unprobed = savedDocument();
+		unprobed.assets = (unprobed.assets as Record<string, unknown>[]).map((asset) => ({
+			...asset,
+			video: { codec: "hevc", fps: 30, width: 0, height: 0, rotation: 90 },
+		}));
+		const probe = vi
+			.fn<VideoProbe>()
+			.mockResolvedValue({ width: 1920, height: 1080, durationMs: 12_000 });
+		const project = await loadDocumentProject(unprobed, probe);
+		expect(project.sourceDims).toEqual({ width: 1080, height: 1920 });
+	});
+
 	it("refuses a document with no media, and one that does not validate", async () => {
 		await expect(loadDocumentProject({ ...savedDocument(), assets: [] }, noProbe)).rejects.toThrow(
 			"does not reference any recorded media",

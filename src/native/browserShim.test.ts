@@ -4,6 +4,7 @@ import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { AxcutDocument } from "@/lib/ai-edition/schema";
 import { installBrowserShims } from "./browserShim";
 import { nativeBridgeClient } from "./client";
+import { queryFontsInstalled } from "./compositorViewClient";
 
 // The bridge contract types `document` as `unknown`; the shim returns real
 // AxcutDocuments, so narrow here rather than reaching for `any`.
@@ -109,5 +110,29 @@ describe("browserShim recording settings", () => {
 		expect(
 			JSON.parse(localStorage.getItem("browser-shim-selected-source") ?? "null"),
 		).toMatchObject({ id: source.id });
+	});
+});
+
+describe("browserShim spell check", () => {
+	it("flags nothing: a browser tab has no macOS dictionary", async () => {
+		expect(await nativeBridgeClient.aiEdition.checkSpelling(["Θεσαλονίκι"])).toEqual({});
+	});
+});
+
+describe("browserShim font check", () => {
+	it("says every font is installed: a browser tab has no OS to ask", async () => {
+		const raw = await window.electronAPI.invokeNativeBridge({
+			domain: "compositor",
+			action: "fontsInstalled",
+			payload: { names: ["CF Asty Std Black", "Inter"] },
+		});
+		expect(raw).toMatchObject({
+			ok: true,
+			data: { installed: { "CF Asty Std Black": true, Inter: true } },
+		});
+		expect(await queryFontsInstalled(["CF Asty Std Black", "Inter"])).toEqual({
+			"CF Asty Std Black": true,
+			Inter: true,
+		});
 	});
 });

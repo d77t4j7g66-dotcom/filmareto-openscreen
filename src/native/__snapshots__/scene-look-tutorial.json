@@ -1,0 +1,326 @@
+[
+	{
+		"id": 0,
+		"startSec": 0,
+		"endSec": 0.4,
+		"clipIndex": 0,
+		"kind": "text",
+		"space": "frame",
+		"x": 0.16665,
+		"y": 0.475,
+		"w": 0.6667000000000001,
+		"h": 0.15,
+		"zIndex": 100000,
+		"text": {
+			"content": "So today we",
+			"color": "#FFFFFF",
+			"backgroundColor": "transparent",
+			"fontSizeRel": 0.03333333333333333,
+			"fontFamily": "Inter",
+			"fontFallback": "Geologica Black",
+			"fontWeight": "bold",
+			"fontStyle": "normal",
+			"textDecoration": "none",
+			"textAlign": "center",
+			"verticalAlign": "bottom",
+			"animation": "none",
+			"runs": [
+				{
+					"start": 0,
+					"len": 2,
+					"color": "#FFFFFF"
+				},
+				{
+					"start": 3,
+					"len": 5,
+					"color": "rgba(255, 255, 255, 0.4)"
+				},
+				{
+					"start": 9,
+					"len": 2,
+					"color": "rgba(255, 255, 255, 0.4)"
+				}
+			],
+			"stroke": {
+				"color": "#000000",
+				"em": 0.04
+			},
+			"shadow": {
+				"color": "rgba(0, 0, 0, 0.85)",
+				"blurEm": 0.2,
+				"yEm": 0.05
+			},
+			"fx": {}
+		}
+	},
+	{
+		"id": 1,
+		"startSec": 0.4,
+		"endSec": 0.8,
+		"clipIndex": 0,
+		"kind": "text",
+		"space": "frame",
+		"x": 0.16665,
+		"y": 0.475,
+		"w": 0.6667000000000001,
+		"h": 0.15,
+		"zIndex": 100000,
+		"text": {
+			"content": "So today we",
+			"color": "#FFFFFF",
+			"backgroundColor": "transparent",
+			"fontSizeRel": 0.03333333333333333,
+			"fontFamily": "Inter",
+			"fontFallback": "Geologica Black",
+			"fontWeight": "bold",
+			"fontStyle": "normal",
+			"textDecoration": "none",
+			"textAlign": "center",
+			"verticalAlign": "bottom",
+			"animation": "none",
+			"runs": [
+				{
+					"start": 0,
+					"len": 2,
+					"color": "rgba(255, 255, 255, 0.75)"
+				},
+				{
+					"start": 3,
+					"len": 5,
+					"color": "#FFFFFF"
+				},
+				{
+					"start": 9,
+					"len": 2,
+					"color": "rgba(255, 255, 255, 0.4)"
+				}
+			],
+			"stroke": {
+				"color": "#000000",
+				"em": 0.04
+			},
+			"shadow": {
+				"color": "rgba(0, 0, 0, 0.85)",
+				"blurEm": 0.2,
+				"yEm": 0.05
+			},
+			"fx": {}
+		}
+	},
+	{
+		"id": 2,
+		"startSec": 0.8,
+		"endSec": 1.2,
+		"clipIndex": 0,
+		"kind": "text",
+		"space": "frame",
+		"x": 0.16665,
+		"y": 0.475,
+		"w": 0.6667000000000001,
+		"h": 0.15,
+		"zIndex": 100000,
+		"text": {
+			"content": "So today we",
+			"color": "#FFFFFF",
+			"backgroundColor": "transparent",
+			"fontSizeRel": 0.03333333333333333,
+			"fontFamily": "Inter",
+			"fontFallback": "Geologica Black",
+			"fontWeight": "bold",
+			"fontStyle": "normal",
+			"textDecoration": "none",
+			"textAlign": "center",
+			"verticalAlign": "bottom",
+			"animation": "none",
+			"runs": [
+				{
+					"start": 0,
+					"len": 2,
+					"color": "rgba(255, 255, 255, 0.75)"
+				},
+				{
+					"start": 3,
+					"len": 5,
+					"color": "rgba(255, 255, 255, 0.75)"
+				},
+				{
+					"start": 9,
+					"len": 2,
+					"color": "#FFFFFF"
+				}
+			],
+			"stroke": {
+				"color": "#000000",
+				"em": 0.04
+			},
+			"shadow": {
+				"color": "rgba(0, 0, 0, 0.85)",
+				"blurEm": 0.2,
+				"yEm": 0.05
+			},
+			"fx": {}
+		}
+	},
+	{
+		"id": 3,
+		"startSec": 1.2,
+		"endSec": 1.6,
+		"clipIndex": 0,
+		"kind": "text",
+		"space": "frame",
+		"x": 0.16665,
+		"y": 0.475,
+		"w": 0.6667000000000001,
+		"h": 0.15,
+		"zIndex": 100001,
+		"text": {
+			"content": "record the screen",
+			"color": "#FFFFFF",
+			"backgroundColor": "transparent",
+			"fontSizeRel": 0.03333333333333333,
+			"fontFamily": "Inter",
+			"fontFallback": "Geologica Black",
+			"fontWeight": "bold",
+			"fontStyle": "normal",
+			"textDecoration": "none",
+			"textAlign": "center",
+			"verticalAlign": "bottom",
+			"animation": "none",
+			"runs": [
+				{
+					"start": 0,
+					"len": 6,
+					"color": "#FFFFFF"
+				},
+				{
+					"start": 7,
+					"len": 3,
+					"color": "rgba(255, 255, 255, 0.4)"
+				},
+				{
+					"start": 11,
+					"len": 6,
+					"color": "rgba(255, 255, 255, 0.4)"
+				}
+			],
+			"stroke": {
+				"color": "#000000",
+				"em": 0.04
+			},
+			"shadow": {
+				"color": "rgba(0, 0, 0, 0.85)",
+				"blurEm": 0.2,
+				"yEm": 0.05
+			},
+			"fx": {}
+		}
+	},
+	{
+		"id": 4,
+		"startSec": 1.6,
+		"endSec": 2,
+		"clipIndex": 0,
+		"kind": "text",
+		"space": "frame",
+		"x": 0.16665,
+		"y": 0.475,
+		"w": 0.6667000000000001,
+		"h": 0.15,
+		"zIndex": 100001,
+		"text": {
+			"content": "record the screen",
+			"color": "#FFFFFF",
+			"backgroundColor": "transparent",
+			"fontSizeRel": 0.03333333333333333,
+			"fontFamily": "Inter",
+			"fontFallback": "Geologica Black",
+			"fontWeight": "bold",
+			"fontStyle": "normal",
+			"textDecoration": "none",
+			"textAlign": "center",
+			"verticalAlign": "bottom",
+			"animation": "none",
+			"runs": [
+				{
+					"start": 0,
+					"len": 6,
+					"color": "rgba(255, 255, 255, 0.75)"
+				},
+				{
+					"start": 7,
+					"len": 3,
+					"color": "#FFFFFF"
+				},
+				{
+					"start": 11,
+					"len": 6,
+					"color": "rgba(255, 255, 255, 0.4)"
+				}
+			],
+			"stroke": {
+				"color": "#000000",
+				"em": 0.04
+			},
+			"shadow": {
+				"color": "rgba(0, 0, 0, 0.85)",
+				"blurEm": 0.2,
+				"yEm": 0.05
+			},
+			"fx": {}
+		}
+	},
+	{
+		"id": 5,
+		"startSec": 2,
+		"endSec": 3.4,
+		"clipIndex": 0,
+		"kind": "text",
+		"space": "frame",
+		"x": 0.16665,
+		"y": 0.475,
+		"w": 0.6667000000000001,
+		"h": 0.15,
+		"zIndex": 100001,
+		"text": {
+			"content": "record the screen",
+			"color": "#FFFFFF",
+			"backgroundColor": "transparent",
+			"fontSizeRel": 0.03333333333333333,
+			"fontFamily": "Inter",
+			"fontFallback": "Geologica Black",
+			"fontWeight": "bold",
+			"fontStyle": "normal",
+			"textDecoration": "none",
+			"textAlign": "center",
+			"verticalAlign": "bottom",
+			"animation": "none",
+			"runs": [
+				{
+					"start": 0,
+					"len": 6,
+					"color": "rgba(255, 255, 255, 0.75)"
+				},
+				{
+					"start": 7,
+					"len": 3,
+					"color": "rgba(255, 255, 255, 0.75)"
+				},
+				{
+					"start": 11,
+					"len": 6,
+					"color": "#FFFFFF"
+				}
+			],
+			"stroke": {
+				"color": "#000000",
+				"em": 0.04
+			},
+			"shadow": {
+				"color": "rgba(0, 0, 0, 0.85)",
+				"blurEm": 0.2,
+				"yEm": 0.05
+			},
+			"fx": {}
+		}
+	}
+]

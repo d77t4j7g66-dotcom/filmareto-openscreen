@@ -51,6 +51,7 @@ import { toast } from "sonner";
 import { Tooltip, TooltipProvider } from "@/components/ui/tooltip";
 import { toFileUrl } from "@/components/video-editor/projectPersistence";
 import {
+	DEFAULT_CROP_REGION,
 	WALLPAPER_MOTIONS,
 	type WallpaperMotion,
 	type WebcamBackgroundMode,
@@ -62,6 +63,11 @@ import {
 	collapseTracksToPills,
 	trackGroupId,
 } from "@/lib/ai-edition/document/audioTracks";
+import {
+	type QuarterTurns,
+	rotationOfPicture,
+	turnedSize,
+} from "@/lib/ai-edition/document/cameraRotation";
 import { documentHasTiltedZoom } from "@/lib/ai-edition/document/cameraZooms";
 import {
 	clearOwnFramePositions,
@@ -102,7 +108,9 @@ import {
 	DUCK_DEPTH_MIN_DB,
 	getEditorSettings,
 	STEM_GAIN_FLOOR_DB,
+	webcamMaskFor,
 	webcamPresetForFormat,
+	webcamRoundnessPatch,
 } from "@/lib/ai-edition/store/editorSettings";
 import { useProjectStore } from "@/lib/ai-edition/store/projectStore";
 import { useCaptions } from "@/lib/ai-edition/store/useCaptions";
@@ -121,7 +129,11 @@ import {
 	type TrimRun,
 	voiceoverPlacements,
 } from "@/lib/ai-edition/timeline/aggregated-transcript";
-import { assetCameraSource, hasAnyClipWithCamera } from "@/lib/ai-edition/timeline/camera";
+import {
+	assetCameraSource,
+	hasAnyCameraPicture,
+	hasAnyClipWithCamera,
+} from "@/lib/ai-edition/timeline/camera";
 import { breatheCut } from "@/lib/ai-edition/timeline/cut-breath";
 import { formatMs } from "@/lib/ai-edition/timeline/format";
 import { removedRawSpans } from "@/lib/ai-edition/timeline/programme-time";
@@ -174,8 +186,9 @@ import {
 	segmentCameraFrame,
 } from "@/native/compositorViewClient";
 import { ROUNDNESS_SLIDER_MAX_PX } from "@/native/paramUnits";
-import { wallpaperAcceptsMotion } from "@/native/sceneDescription";
+import { wallpaperAcceptsMotion, webcamBoxSourceSize } from "@/native/sceneDescription";
 import { ASPECT_RATIO_PRESETS, type AspectRatio } from "@/utils/aspectRatioUtils";
+import { canRotateCamera } from "@/utils/platformUtils";
 import { useClickSound } from "../../hooks/useClickSound";
 import { useCanSegmentCamera } from "../../native/hooks/useSegmentationSupport";
 import { CaptionsPane } from "./CaptionsPane";
@@ -184,6 +197,7 @@ import { insertionsEnabled } from "./insertionsEnabled";
 import styles from "./NewEditorShell.module.css";
 import { useHasRecordedCursor, useRecordedCursorTypes } from "./recordedCursorTypes";
 import { useTranscriptionLabel } from "./TranscriptionStatus";
+import { TurnedVideo } from "./TurnedVideo";
 import { transcriptionBusyLabel } from "./transcriptionBusyLabel";
 
 interface PaneProps {
@@ -984,7 +998,15 @@ export function TranscriptPane({
 		insertionsEnabled() ? "transcript.editingHintDev" : "transcript.editingHint",
 	);
 
-	if (captionsOpen) return <CaptionsPane onClose={() => setCaptionsOpen(false)} />;
+	if (captionsOpen) {
+		return (
+			<CaptionsPane
+				onClose={() => setCaptionsOpen(false)}
+				onSeek={onSeek}
+				busyAssetIds={busyAssetIds}
+			/>
+		);
+	}
 
 	if (placements.length === 0 || !hasAnyTranscript) {
 		return (
@@ -3011,7 +3033,7 @@ const CAMERA_BACKGROUND_MODES: Array<{
 	},
 ];
 
-export function LayoutPane() {
+export function LayoutPane({ cameraTurn }: { cameraTurn?: ReactNode } = {}) {
 	const canSegmentCamera = useCanSegmentCamera();
 	const ts = useScopedT("settings");
 	const { settings, set, setLive, commit, hasDocument } = useEditorSettings();
@@ -3036,14 +3058,33 @@ export function LayoutPane() {
 		() => (document ? hasAnyClipWithCamera(document.assets, document.timeline.clips) : false),
 		[document],
 	);
-	// No screen take's camera to arrange, but a talking head whose cut can be placed.
+	// No screen take's camera to arrange, but a talking head: its cut can be placed, and its camera
+	// turned upright.
 	const cameraOnlyFraming = useMemo(
-		() => !!document && !hasAnyCamera && hasTakeFramePosition(document),
+		() =>
+			!!document &&
+			!hasAnyCamera &&
+			(hasTakeFramePosition(document) ||
+				(canRotateCamera() && hasAnyCameraPicture(document.assets, document.timeline.clips))),
 		[document, hasAnyCamera],
 	);
 	const effectiveLayoutPreset = resolveWebcamLayoutPreset(
 		settings.webcamLayoutPreset,
 		hasAnyCamera,
+	);
+	// The camera the shape controls act on: the one of the clip under the playhead. A portrait one
+	// nobody gave a mask is drawn in its own shape (`webcamMaskFor`), so the picker and the sliders
+	// show that, the same as the preview, and not the factory square the box is not.
+	const cameraTrack = useProjectStore((s) => {
+		const assetId = clipUnderPlayhead(s.document, s.currentTimeSec)?.assetId;
+		return s.document?.assets.find((a) => a.id === assetId)?.cameraTrack ?? null;
+	});
+	// Portrait is the camera's own picture, uncropped: a legacy crop narrower than a landscape
+	// camera does not make it one.
+	const mask = webcamMaskFor(
+		settings,
+		webcamBoxSourceSize(cameraTrack, null, DEFAULT_CROP_REGION),
+		effectiveLayoutPreset,
 	);
 
 	// Synchro initiale : cf. NativeCompositorOverlay (`pushAllNativeParams`).
@@ -3068,14 +3109,22 @@ export function LayoutPane() {
 	const helpText = hasDocument && !hasAnyCamera ? ts("layout.helpNoWebcam") : ts("layout.help");
 	// The first camera on the timeline, as a URL the thumbnail can load. `assetCameraSource`
 	// rather than the raw track, for the same reason every other camera consumer uses it.
-	const cameraSrc = useMemo(() => {
+	const camera = useMemo(() => {
 		if (!document) return null;
 		for (const clip of document.timeline.clips) {
-			const { path } = assetCameraSource(document.assets.find((a) => a.id === clip.assetId));
-			if (path) return /^(https?|blob|data):/.test(path) ? path : toFileUrl(path);
+			const asset = document.assets.find((a) => a.id === clip.assetId);
+			const { path } = assetCameraSource(asset);
+			if (path) {
+				return {
+					src: /^(https?|blob|data):/.test(path) ? path : toFileUrl(path),
+					// The file is the picture as filmed; this is what turns it upright (a camera on its side).
+					rotation: asset ? rotationOfPicture(asset, "camera") : (0 as QuarterTurns),
+				};
+			}
 		}
 		return null;
 	}, [document]);
+	const cameraSrc = camera?.src ?? null;
 	const webcamCrop = settings.webcamCropRegion;
 	// Read straight off the pan, not back out of the rect. The rect cannot answer at 100%
 	// zoom — it is the whole frame, so its offset is 0 whatever the user chose — and it gave
@@ -3102,6 +3151,7 @@ export function LayoutPane() {
 				icon={<Camera size={16} />}
 				helpText={ts("layout.helpCameraOnly")}
 			>
+				{cameraTurn}
 				<FramePositionField />
 			</Pane>
 		);
@@ -3224,6 +3274,12 @@ export function LayoutPane() {
 						disabled={layoutControlsDisabled}
 						onChange={(next) => setLive({ webcamShadow: next })}
 						onCommit={() => void commit()}
+					/>
+					<WebcamBorderCells
+						settings={settings}
+						disabled={layoutControlsDisabled}
+						setLive={setLive}
+						commit={() => void commit()}
 					/>
 					<div
 						className={`${styles.field} ${styles.fieldStack}`}
@@ -3375,17 +3431,16 @@ export function LayoutPane() {
 											y={shape.y}
 											width={shape.w}
 											height={shape.h}
-											rx={(settings.webcamRoundness * Math.min(shape.w, shape.h)) / 2}
+											rx={(mask.roundness * Math.min(shape.w, shape.h)) / 2}
 										/>
 									</svg>
 								),
 							}))}
-							value={settings.webcamMaskShape}
+							value={mask.shape}
 							disabled={layoutControlsDisabled}
 							onChange={(shape) => {
 								// An untouched roundness follows the shape to its own default; a tuned one stays.
-								const untouched =
-									settings.webcamRoundness === DEFAULT_WEBCAM_ROUNDNESS[settings.webcamMaskShape];
+								const untouched = mask.roundness === DEFAULT_WEBCAM_ROUNDNESS[mask.shape];
 								void set({
 									webcamMaskShape: shape,
 									...(untouched ? { webcamRoundness: DEFAULT_WEBCAM_ROUNDNESS[shape] } : {}),
@@ -3396,7 +3451,7 @@ export function LayoutPane() {
 							}}
 						/>
 					</div>
-					{settings.webcamMaskShape === "square" ? null : (
+					{mask.shape === "square" ? null : (
 						<div
 							className={`${styles.field} ${styles.fieldStack}`}
 							style={{ padding: "0 var(--sp-4) 12px" }}
@@ -3419,13 +3474,15 @@ export function LayoutPane() {
 						<SliderCell
 							full
 							label={ts("effects.roundness")}
-							value={Math.round(settings.webcamRoundness * 100)}
+							value={Math.round(mask.roundness * 100)}
 							min={0}
 							max={100}
-							defaultValue={Math.round(DEFAULT_WEBCAM_ROUNDNESS[settings.webcamMaskShape] * 100)}
+							defaultValue={Math.round(DEFAULT_WEBCAM_ROUNDNESS[mask.shape] * 100)}
 							suffix="%"
 							disabled={layoutControlsDisabled}
-							onChange={(next) => setLive({ webcamRoundness: next / 100 })}
+							// A portrait camera's own shape is stored with the roundness, so the box does
+							// not jump to the factory square under the slider (`webcamRoundnessPatch`).
+							onChange={(next) => setLive(webcamRoundnessPatch(settings, mask, next / 100))}
 							onCommit={() => void commit()}
 						/>
 						<SliderCell
@@ -3440,6 +3497,12 @@ export function LayoutPane() {
 							disabled={layoutControlsDisabled}
 							onChange={(next) => setLive({ webcamShadow: next })}
 							onCommit={() => void commit()}
+						/>
+						<WebcamBorderCells
+							settings={settings}
+							disabled={layoutControlsDisabled}
+							setLive={setLive}
+							commit={() => void commit()}
 						/>
 						{isPip ? (
 							<SliderCell
@@ -3602,11 +3665,13 @@ export function LayoutPane() {
 					) : null}
 				</>
 			) : null}
+			{cameraTurn}
 			<FramePositionField />
 			<div className={styles.sectionLabel}>{ts("layout.webcamFraming")}</div>
 			<WebcamFraming
 				label={ts("layout.webcamFraming")}
 				src={cameraSrc}
+				rotation={camera?.rotation ?? 0}
 				crop={webcamCrop}
 				pan={cropPan}
 				background={
@@ -3621,7 +3686,7 @@ export function LayoutPane() {
 				disabled={layoutControlsDisabled}
 				hint={ts("layout.webcamFramingDrag")}
 				// The camera is cover-cut to its box; the pan places the cut at full size too.
-				panAtFull={!isPip || settings.webcamMaskShape === "square"}
+				panAtFull={!isPip || mask.shape === "square"}
 				coverPan={settings.webcamCoverPan}
 				onCoverPanLive={(next) => setLive({ webcamCoverPan: next })}
 				onFrameLive={setCropFrame}
@@ -3640,19 +3705,38 @@ type FrameCorner = (typeof FRAME_CORNERS)[number];
  *  of the frame for the blur mode to blur. `null` when this machine cannot segment. */
 async function cutOutSubject(
 	video: HTMLVideoElement,
+	rotation: QuarterTurns = 0,
 ): Promise<{ mask: string; backdrop: string } | null> {
 	const canvas = document.createElement("canvas");
 	const ctx = canvas.getContext("2d");
 	if (!ctx || video.videoWidth === 0) return null;
+	// Both are of the UPRIGHT picture, as the compositor feeds them (it turns the frame first): the
+	// frame is drawn turned into the canvas, which has the upright shape.
+	const upright = turnedSize({ width: video.videoWidth, height: video.videoHeight }, rotation);
+	const drawUpright = () => {
+		if (rotation === 0) {
+			ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+			return;
+		}
+		ctx.save();
+		ctx.translate(canvas.width / 2, canvas.height / 2);
+		ctx.rotate((rotation * Math.PI) / 180);
+		// Before the turn the frame has the file's own shape: the canvas' sides swap for a quarter turn.
+		const quarter = rotation === 90 || rotation === 270;
+		const w = quarter ? canvas.height : canvas.width;
+		const h = quarter ? canvas.width : canvas.height;
+		ctx.drawImage(video, -w / 2, -h / 2, w, h);
+		ctx.restore();
+	};
 	// Blurred, a small copy is as good as the full frame. It keeps the camera's shape.
 	canvas.width = SEGMENTATION_WIDTH;
-	canvas.height = Math.round((SEGMENTATION_WIDTH * video.videoHeight) / video.videoWidth);
-	ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+	canvas.height = Math.round((SEGMENTATION_WIDTH * upright.height) / upright.width);
+	drawUpright();
 	const backdrop = canvas.toDataURL("image/jpeg");
 	// The model sees the whole frame squeezed to its input size, as the compositor feeds it.
 	canvas.width = SEGMENTATION_WIDTH;
 	canvas.height = SEGMENTATION_HEIGHT;
-	ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+	drawUpright();
 	const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
 	const mask = await segmentCameraFrame(new Uint8Array(pixels.buffer));
 	if (!mask) return null;
@@ -3677,6 +3761,7 @@ async function cutOutSubject(
 function WebcamFraming({
 	label,
 	src,
+	rotation = 0,
 	crop,
 	pan,
 	background,
@@ -3690,6 +3775,8 @@ function WebcamFraming({
 }: {
 	label: string;
 	src: string | null;
+	/** The clockwise quarter turns from the file to the upright picture: the thumbnail is shown turned. */
+	rotation?: QuarterTurns;
 	crop: { x: number; y: number; width: number; height: number };
 	pan: { x: number; y: number };
 	/** The camera background to show on the thumbnail, `null` for the raw camera. */
@@ -3712,29 +3799,35 @@ function WebcamFraming({
 }) {
 	const boxRef = useRef<HTMLDivElement | null>(null);
 	const videoRef = useRef<HTMLVideoElement | null>(null);
-	// The source whose chosen frame is on screen, the one the cutout is taken from.
-	const [seekedSrc, setSeekedSrc] = useState<string | null>(null);
+	// The frame on screen, by source AND turn: the video is a new element for a turn that changes how
+	// it is laid out, and the cutout is taken from the frame as it is turned.
+	const frameKey = `${src ?? ""}|${rotation}`;
+	const [seekedKey, setSeekedKey] = useState<string | null>(null);
 	// Segmented once per source: the mask depends on the picture alone, so changing the mode,
 	// the blur or the wallpaper afterwards is plain CSS over it. Nothing runs while the
 	// background is "none".
-	const [cutout, setCutout] = useState<{ src: string; mask: string; backdrop: string } | null>(
-		null,
-	);
+	const [cutout, setCutout] = useState<{
+		src: string;
+		rotation: QuarterTurns;
+		mask: string;
+		backdrop: string;
+	} | null>(null);
 	const wantsCutout = background !== null;
 	useEffect(() => {
 		const video = videoRef.current;
-		if (!wantsCutout || !video || src === null || seekedSrc !== src) return;
+		if (!wantsCutout || !video || src === null || seekedKey !== frameKey) return;
 		let current = true;
-		cutOutSubject(video)
+		cutOutSubject(video, rotation)
 			.then((result) => {
-				if (current && result) setCutout({ src, ...result });
+				if (current && result) setCutout({ src, rotation, ...result });
 			})
 			.catch((err) => console.warn("[webcam-framing] segmentation failed:", err));
 		return () => {
 			current = false;
 		};
-	}, [wantsCutout, src, seekedSrc]);
-	const shown = background && cutout?.src === src ? cutout : null;
+	}, [wantsCutout, src, seekedKey, frameKey, rotation]);
+	// The cutout is of the picture as it was turned when it was taken.
+	const shown = background && cutout?.src === src && cutout.rotation === rotation ? cutout : null;
 	// The shader's blur radius (`blur_webcam_bg`) as a CSS deviation, at the scale of a typical
 	// PiP bubble: the thumbnail cannot know the real one, so this is close, not exact.
 	const blurPx = background ? (background.blurIntensity * 22 + 1.5) / 4 : 0;
@@ -3743,12 +3836,17 @@ function WebcamFraming({
 		| { kind: "resize"; anchor: { x: number; y: number }; corner: FrameCorner }
 		| null
 	>(null);
-	// The camera's own shape, read from ITS metadata: tied to the source it was read from, so
+	// The camera FILE's own size, read from ITS metadata: tied to the source it was read from, so
 	// another camera starts over at 16:9, and the picture stays hidden until its own shape is
-	// known rather than showing a frame in the previous one's.
-	const [metadata, setMetadata] = useState<{ src: string; aspect: number } | null>(null);
-	const ready = src !== null && metadata?.src === src;
-	const aspect = ready ? metadata.aspect : 16 / 9;
+	// known rather than showing a frame in the previous one's. The shape is derived from it at
+	// render, turned by the CURRENT turn: a turn made while the pane is open (90 to 180 keeps the
+	// same element, so no metadata arrives again) changes the shape without a new read.
+	const [fileSize, setFileSize] = useState<{ src: string; width: number; height: number } | null>(
+		null,
+	);
+	const ready = src !== null && fileSize?.src === src;
+	const upright = ready ? turnedSize(fileSize, rotation) : null;
+	const aspect = upright ? upright.width / upright.height : 16 / 9;
 	const size = crop.width;
 	const roomy = size < 0.999;
 	const movable = !disabled && (roomy || panAtFull);
@@ -3807,6 +3905,9 @@ function WebcamFraming({
 			corner.startsWith("n") ? anchor.y - next : anchor.y,
 		);
 	};
+	const cutoutMask: CSSProperties | undefined = shown
+		? { maskImage: `url(${shown.mask})`, maskSize: "100% 100%" }
+		: undefined;
 	const endGesture = () => {
 		if (!gestureRef.current) return;
 		gestureRef.current = null;
@@ -3815,7 +3916,12 @@ function WebcamFraming({
 
 	return (
 		<div className={styles.framing}>
-			<div ref={boxRef} className={styles.framingBox} style={{ aspectRatio: aspect }}>
+			<div
+				ref={boxRef}
+				className={styles.framingBox}
+				data-aspect={aspect}
+				style={{ aspectRatio: aspect }}
+			>
 				{shown && background?.mode === "blur" ? (
 					// Oversized by the blur's reach, so its faded edge falls outside the box.
 					<div
@@ -3834,13 +3940,19 @@ function WebcamFraming({
 					/>
 				) : null}
 				{src ? (
-					<video
+					<TurnedVideo
+						// A new element for each turn, so its metadata and frame come again for it.
+						key={rotation}
 						ref={videoRef}
+						rotation={rotation}
 						className={styles.framingVideo}
 						src={src}
+						// The mask is of the upright picture: on a turned video it would turn with it, so it
+						// sits on the box the video is turned in.
+						boxStyle={rotation !== 0 ? cutoutMask : undefined}
 						style={{
 							visibility: ready ? "visible" : "hidden",
-							...(shown ? { maskImage: `url(${shown.mask})`, maskSize: "100% 100%" } : {}),
+							...(rotation === 0 ? cutoutMask : {}),
 						}}
 						muted
 						playsInline
@@ -3849,12 +3961,12 @@ function WebcamFraming({
 						onLoadedMetadata={(e) => {
 							const video = e.currentTarget;
 							if (video.videoWidth > 0 && video.videoHeight > 0) {
-								setMetadata({ src, aspect: video.videoWidth / video.videoHeight });
+								setFileSize({ src, width: video.videoWidth, height: video.videoHeight });
 							}
 							// A frame from the take rather than its first one, which is often black.
 							video.currentTime = Math.min(1, (video.duration || 0) / 2);
 						}}
-						onSeeked={() => setSeekedSrc(src)}
+						onSeeked={() => setSeekedKey(frameKey)}
 					/>
 				) : null}
 				<div
@@ -4782,6 +4894,53 @@ function namedLevelRow(
 				onChange={onChange}
 			/>
 		</div>
+	);
+}
+
+/** The stroke around the camera: its width, then its colour once there is one. */
+function WebcamBorderCells({
+	settings,
+	disabled,
+	setLive,
+	commit,
+}: {
+	settings: { webcamBorder: number; webcamBorderColor: string };
+	disabled?: boolean;
+	setLive: (patch: { webcamBorder?: number; webcamBorderColor?: string }) => void;
+	commit: () => void;
+}) {
+	const ts = useScopedT("settings");
+	return (
+		<>
+			<SliderCell
+				full
+				label={ts("layout.webcamBorder")}
+				value={settings.webcamBorder}
+				min={0}
+				max={30}
+				defaultValue={0}
+				step={1}
+				disabled={disabled}
+				onChange={(next) => setLive({ webcamBorder: next })}
+				onCommit={commit}
+			/>
+			{settings.webcamBorder > 0 ? (
+				<label
+					className={`${styles.field} ${styles.fieldStack}`}
+					style={{ padding: "0 var(--sp-4) 12px" }}
+				>
+					<span className={styles.fieldLabel}>{ts("layout.webcamBorderColor")}</span>
+					<input
+						type="color"
+						value={settings.webcamBorderColor}
+						disabled={disabled}
+						aria-label={ts("layout.webcamBorderColor")}
+						onChange={(event) => setLive({ webcamBorderColor: event.target.value })}
+						onBlur={commit}
+					/>
+				</label>
+			) : null}
+		</>
 	);
 }
 

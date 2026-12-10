@@ -1,0 +1,25 @@
+/* The top of the captions pane. The list has its own header and its own edge-to-edge rows, so
+   there is no card around it: the wrapper only caps its height.
+
+   The cap is in viewport units, not a percentage of the pane: the inspector is as tall as its
+   content up to a maximum, so the pane's own height is not definite and a percentage would come to
+   nothing (the list would grow to its whole length). The pane is at most the window less 304px (the
+   title bar, the timeline, the handle and the inspector's own margins), so 30vh is half of the pane
+   body at 860px, 44% at 1080px and 60% at 700px.
+
+   A flex column, so that the list (a flex item that may shrink) is what gives way when the cap is
+   reached, and only its rows scroll. */
+.area {
+	display: flex;
+	flex-direction: column;
+	min-height: 0;
+	max-height: 30vh;
+	margin-bottom: var(--sp-2);
+}
+
+/* The one line that stands in for the list while a translation is showing. */
+.note {
+	margin: 0 var(--sp-4) var(--sp-3);
+	font: 400 12px/1.5 var(--font-body);
+	color: var(--muted);
+}

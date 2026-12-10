@@ -496,6 +496,10 @@ export interface AnnotationRegion {
 	imageContent?: string; // Separate storage for image data URL
 	/** `"frame"`: placed on the output frame. Absent: on the footage (see annotations/placement.ts). */
 	space?: "frame";
+	/** A look's stand-in family for a title font the Mac may lack. */
+	fontFallback?: string;
+	/** The key a keycap shows, apart from its text. */
+	keycapToken?: string;
 	position: AnnotationPosition;
 	size: AnnotationSize;
 	style: AnnotationTextStyle;
@@ -504,10 +508,14 @@ export interface AnnotationRegion {
 	annotationSource?: "auto-caption" | "keycap";
 	/** The keycaps of one key combination: they move and scale together. */
 	annotationGroup?: string;
+	/** A hook on the Hooks track (`lib/ai-edition/hooks/model.ts`). */
+	hook?: { id: string; family: string };
 	figureData?: FigureData;
 	blurData?: BlurData;
 	pipData?: PipData;
 	graphicData?: GraphicData;
+	/** Drawn behind the speaker: the camera's person mask is laid back over it. */
+	behind?: boolean;
 }
 
 export const DEFAULT_ANNOTATION_POSITION: AnnotationPosition = {

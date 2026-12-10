@@ -1,3 +1,6 @@
+import type { QuarterTurns } from "./ai-edition/document/cameraRotation";
+import { quarterTurnsFrom } from "./camRotation";
+
 export interface ProjectMedia {
 	screenVideoPath: string;
 	webcamVideoPath?: string;
@@ -16,6 +19,18 @@ export interface ProjectMedia {
 	 * take's own audio track still carries the mix for preview; this is the master.
 	 */
 	micAudioPath?: string;
+	/**
+	 * The turn the recorder's "Rotate camera" gave the camera file beside the screen take
+	 * (`webcamVideoPath`): clockwise quarter turns from the file to the upright picture. The file
+	 * itself stays as the camera delivered it; the editor stamps this on `cameraTrack.rotation`
+	 * when it links the take. Absent for 0.
+	 */
+	webcamRotation?: QuarterTurns;
+	/**
+	 * The same for a take that IS the camera (a camera-only take): the turn of `screenVideoPath`,
+	 * stamped on `asset.video.rotation`. Absent for 0 and for a screen take.
+	 */
+	screenRotation?: QuarterTurns;
 }
 
 export type CursorCaptureMode = "editable-overlay" | "system";
@@ -78,12 +93,18 @@ export function normalizeProjectMedia(candidate: unknown): ProjectMedia | null {
 			? raw.webcamOffsetMs
 			: undefined;
 
+	// A turn that is not a quarter turn is dropped, as 0 is (the editor's setter would refuse it).
+	const webcamRotation = webcamVideoPath ? quarterTurnsFrom(raw.webcamRotation) : 0;
+	const screenRotation = quarterTurnsFrom(raw.screenRotation);
+
 	return {
 		screenVideoPath,
 		...(webcamVideoPath ? { webcamVideoPath } : {}),
 		...(webcamOffsetMs !== undefined ? { webcamOffsetMs } : {}),
 		...(cursorCaptureMode ? { cursorCaptureMode } : {}),
 		...(micAudioPath ? { micAudioPath } : {}),
+		...(webcamRotation ? { webcamRotation } : {}),
+		...(screenRotation ? { screenRotation } : {}),
 	};
 }
 

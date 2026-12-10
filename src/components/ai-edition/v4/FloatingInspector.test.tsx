@@ -13,6 +13,9 @@ import {
 import type { ReactElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { TITLE_STYLE_IDS } from "@/lib/ai-edition/captions";
+import { builtInLook, DEFAULT_LOOK_ID } from "@/lib/ai-edition/looks/catalog";
+import { withLook as withProjectLook } from "@/lib/ai-edition/looks/project";
 import { assetSchema, clipSchema, createEmptyDocument } from "@/lib/ai-edition/schema";
 import { useProjectStore } from "@/lib/ai-edition/store/projectStore";
 import { nativeBridgeClient } from "@/native";
@@ -33,6 +36,13 @@ vi.mock("@/contexts/I18nContext", () => ({
 	useScopedT: (scope: string) => (key: string) => `${scope}.${key}`,
 }));
 
+// The turn is drawn on macOS only: the control is the one a Mac shows.
+const platform = vi.hoisted(() => ({ canRotate: true }));
+vi.mock("@/utils/platformUtils", async (importOriginal) => ({
+	...(await importOriginal<typeof import("@/utils/platformUtils")>()),
+	canRotateCamera: () => platform.canRotate,
+}));
+
 vi.mock("../RightPanes", async (importOriginal) => ({
 	AudioPane: () => <div data-testid="audio-pane">AudioPane</div>,
 	// The real row: the zoom pane's choices are read and pressed below.
@@ -48,7 +58,13 @@ vi.mock("../RightPanes", async (importOriginal) => ({
 		</div>
 	),
 	CursorPane: () => <div data-testid="cursor-pane">CursorPane</div>,
-	LayoutPane: () => <div data-testid="layout-pane">LayoutPane</div>,
+	// The camera pane takes the "Rotate camera" control as a slot, like the real one.
+	LayoutPane: ({ cameraTurn }: { cameraTurn?: React.ReactNode }) => (
+		<div data-testid="layout-pane">
+			LayoutPane
+			{cameraTurn}
+		</div>
+	),
 	SliderCell: () => <div data-testid="slider-cell">SliderCell</div>,
 	Toggle: () => <div data-testid="toggle">Toggle</div>,
 	TranscriptPane: () => <div data-testid="transcript-pane">TranscriptPane</div>,
@@ -343,6 +359,48 @@ describe("FloatingInspector", () => {
 		const centreOf = (patch: { position: { x: number }; size: { width: number } }) =>
 			patch.position.x + patch.size.width / 2;
 
+		describe("title styles", () => {
+			const STYLE_LABEL = /^settings\.captions\.styles\./;
+			afterEach(() => {
+				useProjectStore.setState({ document: null });
+			});
+			const withLook = (on: boolean) => {
+				const document = createEmptyDocument({ projectId: "p", title: "t" });
+				const look = builtInLook(DEFAULT_LOOK_ID);
+				useProjectStore.setState({
+					document: on && look ? withProjectLook(document, look) : document,
+				});
+			};
+
+			it("shows the 25 style tiles in a project with no look", () => {
+				withLook(false);
+				const { tl } = annotationTl();
+				render(<FloatingInspector {...defaultProps} tl={tl} />);
+				const tiles = screen.getAllByRole("button").filter((b) => {
+					return STYLE_LABEL.test(b.getAttribute("aria-label") ?? "");
+				});
+				expect(tiles).toHaveLength(TITLE_STYLE_IDS.length);
+				expect(screen.queryByText("settings.captions.titleFromLook")).toBeNull();
+			});
+
+			it("hides them in a looked project and says the look sets the style", () => {
+				withLook(true);
+				const { tl } = annotationTl();
+				render(<FloatingInspector {...defaultProps} tl={tl} />);
+				const tiles = screen.getAllByRole("button").filter((b) => {
+					return STYLE_LABEL.test(b.getAttribute("aria-label") ?? "");
+				});
+				expect(tiles).toHaveLength(0);
+				expect(screen.getByText("settings.captions.titleFromLook")).toBeInTheDocument();
+				expect(
+					screen.getByPlaceholderText("settings.annotation.textPlaceholder"),
+				).toBeInTheDocument();
+				expect(
+					screen.getByRole("textbox", { name: "settings.annotation.customSize" }),
+				).toBeInTheDocument();
+			});
+		});
+
 		it("refits the box to the words as they are typed, around the same centre", () => {
 			const { tl, updateAnnotationLive } = annotationTl();
 			render(<FloatingInspector {...defaultProps} tl={tl} />);
@@ -353,6 +411,39 @@ describe("FloatingInspector", () => {
 			expect(patch.content).toBe("A much longer line");
 			expect(patch.size.width).toBeGreaterThan(text.size.width);
 			expect(centreOf(patch)).toBeCloseTo(50, 6);
+		});
+
+		it("keeps the plate's room when the words are retyped", () => {
+			const plated = {
+				...text,
+				style: {
+					...text.style,
+					fontSize: 40,
+					fx: {
+						linePlate: { color: "#f60", radiusEm: 0.3, padXEm: 0.5, padYEm: 0.25, block: true },
+					},
+				},
+			};
+			const bare = { ...plated, style: { ...plated.style, fx: undefined } };
+			const retype = (region: typeof text) => {
+				const updateAnnotationLive = vi.fn();
+				const tl = {
+					...defaultProps.tl,
+					selection: { kind: "annotation", id: "a" },
+					annotationRegions: [region],
+					updateAnnotationLive,
+					commitAnnotationChange: vi.fn(),
+				} as unknown as React.ComponentProps<typeof FloatingInspector>["tl"];
+				const view = render(<FloatingInspector {...defaultProps} tl={tl} />);
+				fireEvent.change(screen.getByPlaceholderText("settings.annotation.textPlaceholder"), {
+					target: { value: "A much longer line" },
+				});
+				view.unmount();
+				return updateAnnotationLive.mock.calls[0][1];
+			};
+			expect(retype(plated as typeof text).size.width).toBeGreaterThan(
+				retype(bare as typeof text).size.width,
+			);
 		});
 
 		it("resizes the text from the preset row and refits its box", () => {
@@ -836,11 +927,34 @@ describe("FloatingInspector", () => {
 			expect(screen.getByTestId("layout-pane")).toBeInTheDocument();
 		});
 
-		it("is left out for a talking head shown whole, or a screen recording with no camera", () => {
+		it("is not offered for a talking head shown whole where a camera cannot be turned: it would hold only a notice", () => {
+			platform.canRotate = false;
+			try {
+				openProject({ face: null }, { aspectRatio: "9:16", formatFollowCursor: false });
+				render(<FloatingInspector {...defaultProps} />);
+				expect(cameraFacet()).toBeNull();
+				cleanup();
+				// A cut to place still earns it the pane there.
+				openProject(
+					{ face: { x: 0.5, y: 0.4 } },
+					{ aspectRatio: "9:16", formatFollowCursor: true },
+				);
+				render(<FloatingInspector {...defaultProps} />);
+				expect(cameraFacet()).toBeVisible();
+			} finally {
+				platform.canRotate = true;
+			}
+		});
+
+		it("is offered for a talking head shown whole too, where its camera can be turned", () => {
+			// "Rotate camera" is in this pane: a camera filmed on its side is turned here, whatever the format.
 			openProject({ face: null }, { aspectRatio: "9:16", formatFollowCursor: false });
 			render(<FloatingInspector {...defaultProps} />);
-			expect(cameraFacet()).toBeNull();
-			cleanup();
+			expect(cameraFacet()).toBeVisible();
+			expect(screen.getByTestId("layout-pane")).toBeInTheDocument();
+		});
+
+		it("is left out for a screen recording with no camera", () => {
 			openProject({}, { aspectRatio: "9:16", formatFollowCursor: true });
 			render(<FloatingInspector {...defaultProps} />);
 			expect(cameraFacet()).toBeNull();
@@ -975,5 +1089,83 @@ describe("AnnotationSizeControl", () => {
 			"placeholder",
 			"40",
 		);
+	});
+});
+
+describe("FloatingInspector camera menu: Rotate camera", () => {
+	const setCameraRotation = vi.fn();
+	const props = (): React.ComponentProps<typeof FloatingInspector> => ({
+		facet: "layout",
+		open: true,
+		onFacetChange: vi.fn(),
+		onToggleOpen: vi.fn(),
+		clips: [],
+		onEditClip: vi.fn(),
+		transcriptProps: {} as unknown as React.ComponentProps<
+			typeof FloatingInspector
+		>["transcriptProps"],
+		tl: {
+			selection: null,
+			clearSelection: vi.fn(),
+			selectedAudioTrackId: null,
+			selectAudioTrack: vi.fn(),
+			setCameraRotation,
+		} as unknown as React.ComponentProps<typeof FloatingInspector>["tl"],
+	});
+
+	function loadScreenTakeWithCamera() {
+		const base = createEmptyDocument({ projectId: "p", title: "t" });
+		useProjectStore.setState({
+			projectId: "p",
+			currentTimeSec: 0,
+			document: {
+				...base,
+				assets: [
+					assetSchema.parse({
+						id: "a1",
+						label: "take",
+						originalPath: "/recordings/screen.mp4",
+						video: { codec: "hevc", width: 2560, height: 1440, fps: 30 },
+						cameraTrack: {
+							sourcePath: "/cam.mov",
+							startMs: 0,
+							offsetMs: 0,
+							visible: true,
+							width: 1920,
+							height: 1080,
+						},
+					}),
+				],
+				timeline: {
+					...base.timeline,
+					clips: [
+						clipSchema.parse({
+							id: "c1",
+							assetId: "a1",
+							sourceStartSec: 0,
+							sourceEndSec: 10,
+							timelineStartSec: 0,
+							timelineEndSec: 10,
+							origin: "user",
+						}),
+					],
+				},
+			},
+		});
+	}
+
+	afterEach(() => {
+		cleanup();
+		platform.canRotate = true;
+		setCameraRotation.mockReset();
+		useProjectStore.setState({ document: null });
+	});
+
+	it("puts a turn control in the camera pane that turns the selected clip's camera", () => {
+		loadScreenTakeWithCamera();
+		render(<FloatingInspector {...props()} />);
+		expect(screen.getByTestId("camera-rotation-angle")).toHaveTextContent("0\u00b0");
+		fireEvent.click(screen.getByRole("button", { name: "editor.studio.cameraRotateRight" }));
+		expect(setCameraRotation).toHaveBeenCalledWith("a1", "camera", 90);
 	});
 });

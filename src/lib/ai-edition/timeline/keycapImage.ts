@@ -92,9 +92,50 @@ function roundedRect(
 	ctx.closePath();
 }
 
+/** The face of a keycap legend: a look's title font, else the system one as always. */
+export interface KeycapFont {
+	family: string;
+	fallback?: string | null;
+	bold?: boolean;
+}
+
+const SYSTEM_STACK = `-apple-system, "SF Pro Display", "Helvetica Neue", sans-serif`;
+
+/**
+ * The canvas font string of a legend. With a font: its family, its fallback when it differs, then
+ * the system stack as the last resort. Without: today's string, byte for byte. `bold` decides the
+ * weight when given (a single-face family draws one weight); else `weight` is used.
+ */
+export function keycapFontCss(font: KeycapFont | undefined, weight: number, px: number): string {
+	if (!font) return `${weight} ${px}px ${SYSTEM_STACK}`;
+	const w = font.bold === undefined ? weight : font.bold ? 700 : 400;
+	const names = [font.family];
+	if (font.fallback && font.fallback !== font.family) names.push(font.fallback);
+	const quoted = names.map((name) => `"${name}"`).join(", ");
+	return `${w} ${px}px ${quoted}, -apple-system, sans-serif`;
+}
+
+/**
+ * Waits until the legend's font is ready to draw (both sizes), so the canvas does not take the
+ * fallback for a face that is still loading. Never rejects: a font the app does not ship (a Mac
+ * font) loads nothing and the canvas takes it by name from the system.
+ */
+export async function ensureKeycapFont(font: KeycapFont | undefined): Promise<void> {
+	if (!font || typeof document === "undefined" || !document.fonts?.load) return;
+	const weight = font.bold === false ? 400 : 700;
+	try {
+		await Promise.all(
+			[54, 36].map((px) => document.fonts.load(`${weight} ${px}px "${font.family}"`)),
+		);
+	} catch {
+		// A missing face is not an error: the legend falls back.
+	}
+}
+
 export function renderKeycapImage(
 	tokens: string[],
 	theme: KeycapTheme = "dark",
+	font?: KeycapFont,
 ): KeycapImage | null {
 	if (typeof document === "undefined" || tokens.length === 0) return null;
 	const canvas = document.createElement("canvas");
@@ -128,7 +169,7 @@ export function renderKeycapImage(
 		if (token === PLUS) {
 			// A bare sign between two keys.
 			ctx.fillStyle = theme === "light" ? "#1c1e24" : "#ffffff";
-			ctx.font = `700 64px -apple-system, "SF Pro Display", "Helvetica Neue", sans-serif`;
+			ctx.font = keycapFontCss(font, 700, 64);
 			ctx.textAlign = "center";
 			ctx.textBaseline = "middle";
 			ctx.shadowColor = "rgba(0,0,0,0.35)";
@@ -162,7 +203,7 @@ export function renderKeycapImage(
 		// The legend.
 		const word = [...token].length > 1;
 		ctx.fillStyle = colours.text;
-		ctx.font = `${word ? 600 : 700} ${word ? 36 : 54}px -apple-system, "SF Pro Display", "Helvetica Neue", sans-serif`;
+		ctx.font = keycapFontCss(font, word ? 600 : 700, word ? 36 : 54);
 		ctx.textAlign = "center";
 		ctx.textBaseline = "middle";
 		ctx.fillText(token, x + w / 2, y + KEY_HEIGHT / 2 + 2);

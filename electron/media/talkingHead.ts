@@ -2,11 +2,13 @@ import { execFile, spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import type { QuarterTurns } from "../../src/lib/ai-edition/document/cameraRotation";
 import {
 	type FacePoint,
 	type FaceSample,
 	smoothFaceTrack,
 } from "../../src/lib/ai-edition/timeline/faceTrack";
+import { rotationFilters } from "../resolve-export/media";
 import { extractMono16kPcm, NoAudioTrackError } from "../stt/extractAudio";
 import type { SttTranscribeRequest, SttTranscribeResponse } from "../stt/transcriptionContract";
 import { resolveFfmpeg } from "./audioPeaks";
@@ -40,13 +42,52 @@ export function levelsOf(samples: Float32Array): Float32Array {
 	return levels;
 }
 
-function frameAt(ffmpeg: string, filePath: string, atSec: number, out: string): Promise<void> {
+/** A turn from the renderer, kept only if it is a quarter turn: anything else is no turn. */
+export function asQuarterTurns(value: unknown): QuarterTurns | undefined {
+	return value === 90 || value === 180 || value === 270 ? value : undefined;
+}
+
+/**
+ * One picture of the file, upright. `rotation` is the user's turn of the file (`asset.cameraTrack`
+ * / `asset.video` `rotation`); ffmpeg's CLI already applies a container rotation tag itself, so
+ * only the user turn is added here, as in `rotationFilters`. Vision then sees the picture as it
+ * is shown, and what it finds is in that picture's space.
+ */
+export function frameAtArgs(
+	filePath: string,
+	atSec: number,
+	out: string,
+	rotation?: QuarterTurns,
+): string[] {
+	const turn = rotationFilters(rotation);
+	return [
+		"-v",
+		"error",
+		"-ss",
+		atSec.toFixed(3),
+		"-i",
+		filePath,
+		"-frames:v",
+		"1",
+		...(turn.length > 0 ? ["-vf", turn.join(",")] : []),
+		"-y",
+		out,
+	];
+}
+
+function frameAt(
+	ffmpeg: string,
+	filePath: string,
+	atSec: number,
+	out: string,
+	rotation?: QuarterTurns,
+): Promise<void> {
 	return new Promise((resolve) => {
-		const child = spawn(
-			ffmpeg,
-			["-v", "error", "-ss", atSec.toFixed(3), "-i", filePath, "-frames:v", "1", "-y", out],
-			{ stdio: "ignore", timeout: 20_000, killSignal: "SIGKILL" },
-		);
+		const child = spawn(ffmpeg, frameAtArgs(filePath, atSec, out, rotation), {
+			stdio: "ignore",
+			timeout: 20_000,
+			killSignal: "SIGKILL",
+		});
 		child.on("close", () => resolve());
 		child.on("error", () => resolve());
 	});
@@ -67,11 +108,15 @@ function eyesIn(
 const middle = (values: number[]) =>
 	[...values].sort((a, b) => a - b)[Math.floor(values.length / 2)];
 
-/** The eye line over the whole take: the middle of nine looks, so a turn of the head does not count. */
+/**
+ * The eye line over the whole take: the middle of nine looks, so a turn of the head does not
+ * count. `rotation`: the user's turn of the file, so the look is of the upright picture.
+ */
 export async function findFace(
 	filePath: string,
 	durationSec: number,
 	helper: string,
+	rotation?: QuarterTurns,
 ): Promise<{ x: number; y: number; h: number } | null> {
 	const ffmpeg = resolveFfmpeg();
 	if (!ffmpeg || durationSec <= 0) return null;
@@ -80,7 +125,7 @@ export async function findFace(
 		const hits: { x: number; y: number; h: number }[] = [];
 		for (let i = 0; i < FACE_SAMPLES; i += 1) {
 			const image = path.join(folder, `${i}.png`);
-			await frameAt(ffmpeg, filePath, (durationSec * (i + 0.5)) / FACE_SAMPLES, image);
+			await frameAt(ffmpeg, filePath, (durationSec * (i + 0.5)) / FACE_SAMPLES, image, rotation);
 			const hit = await eyesIn(helper, image);
 			if (hit) hits.push(hit);
 		}
@@ -102,8 +147,17 @@ export function faceTrackInterval(durationSec: number): number {
 	return Math.max(0.5, durationSec / FACE_TRACK_MAX_SAMPLES);
 }
 
-/** One call for the whole take: a picture every `interval` seconds, 640 px wide, named by order. */
-export function faceTrackArgs(filePath: string, folder: string, interval: number): string[] {
+/**
+ * One call for the whole take: a picture every `interval` seconds, 640 px wide, named by order.
+ * `rotation` turns each sampled picture upright before the scale (only the sampled frames are
+ * turned, so it costs next to nothing).
+ */
+export function faceTrackArgs(
+	filePath: string,
+	folder: string,
+	interval: number,
+	rotation?: QuarterTurns,
+): string[] {
 	return [
 		"-v",
 		"error",
@@ -113,7 +167,7 @@ export function faceTrackArgs(filePath: string, folder: string, interval: number
 		filePath,
 		"-an",
 		"-vf",
-		`fps=1/${interval},scale=640:-2`,
+		[`fps=1/${interval}`, ...rotationFilters(rotation), "scale=640:-2"].join(","),
 		"-q:v",
 		"3",
 		"-y",
@@ -124,6 +178,8 @@ export function faceTrackArgs(filePath: string, folder: string, interval: number
 export interface FaceTrackOptions {
 	/** Added to every time: the take's seconds of a camera file's 0 (`cameraTrack` start + offset). */
 	offsetSec?: number;
+	/** The user's turn of the file: the look is of the upright picture, and its points are in that space. */
+	rotation?: QuarterTurns;
 	ffmpeg?: string | null;
 	/** Stops the look: its ffmpeg and helper are killed, and it throws. */
 	signal?: AbortSignal;
@@ -179,7 +235,7 @@ async function runHelperProcess(
 
 /**
  * Where the face is over a whole take, a look every `faceTrackInterval` seconds, smoothed. `t` is
- * seconds of the file, plus `offsetSec`; x, y (and h) are 0-1 of the picture as the file holds it.
+ * seconds of the file, plus `offsetSec`; x, y (and h) are 0-1 of the upright picture (the file turned by `options.rotation`).
  * Null: no face in any look. Throws when the pictures or the looks could not be made, so the
  * caller can tell "none there" from "could not look".
  */
@@ -196,7 +252,7 @@ export async function findFaceTrack(
 	signal?.throwIfAborted();
 	const folder = await fs.mkdtemp(path.join(os.tmpdir(), "filmareto-facetrack-"));
 	try {
-		const args = faceTrackArgs(filePath, folder, interval);
+		const args = faceTrackArgs(filePath, folder, interval, options.rotation);
 		await (options.runFfmpeg ?? ((a, s) => runFfmpegProcess(ffmpeg, a, s)))(args, signal);
 		// Stopped between the two: the helper is not started at all.
 		signal?.throwIfAborted();
@@ -246,12 +302,14 @@ export function createFaceTrackLooks(find: typeof findFaceTrack = findFaceTrack)
 			durationSec: number,
 			helper: string,
 			offsetSec?: number,
+			rotation?: QuarterTurns,
 		): Promise<FaceTrackAnswer> {
 			const controller = new AbortController();
 			running.add(controller);
 			try {
 				return await find(filePath, durationSec, helper, {
 					offsetSec,
+					rotation,
 					signal: controller.signal,
 				});
 			} catch (error) {
@@ -322,10 +380,11 @@ export async function analyseTalkingHead(
 	filePath: string,
 	durationSec: number,
 	helper: string | null,
+	rotation?: QuarterTurns,
 ): Promise<TalkingHeadAnalysis> {
 	try {
 		const samples = await extractMono16kPcm(filePath);
-		const face = helper ? await findFace(filePath, durationSec, helper) : null;
+		const face = helper ? await findFace(filePath, durationSec, helper, rotation) : null;
 		return { success: true, levelsDb: levelsOf(samples), face };
 	} catch (error) {
 		if (error instanceof NoAudioTrackError) return { success: false, noSound: true };

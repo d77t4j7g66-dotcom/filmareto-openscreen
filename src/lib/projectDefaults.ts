@@ -159,11 +159,19 @@ export const WEBCAM_SIZE_MAX = 60;
  * rounding folded into one value; they split here into the two settings, the way
  * `readRecordingFrame` splits the old window themes. A stored roundness wins; with no shape
  * stored at all, both are the factory default.
+ *
+ * `chosen` is whether anything of the mask was stored: a shape this build knows, or a roundness.
+ * Without it the square is the factory's, nobody's choice, and `resolveWebcamMask` may give a
+ * camera whose picture is portrait its own shape instead. A mask a style preset or the last
+ * project's look carried in is stored too, so it counts as chosen: those writes cannot be told
+ * from the user's own.
  */
 export function readWebcamMask(
 	shape: unknown,
 	roundness: unknown,
-): { shape: WebcamMask; roundness: number } {
+): { shape: WebcamMask; roundness: number; chosen: boolean } {
+	const knownShape =
+		shape === "square" || shape === "circle" || shape === "rectangle" || shape === "rounded";
 	const proportion: WebcamMask =
 		shape === "square" || shape === "circle"
 			? "square"
@@ -184,7 +192,33 @@ export function readWebcamMask(
 			typeof roundness === "number" && Number.isFinite(roundness)
 				? Math.min(1, Math.max(0, roundness))
 				: fromShape,
+		chosen: knownShape || (typeof roundness === "number" && Number.isFinite(roundness)),
 	};
+}
+
+/**
+ * The camera's proportions and rounding as picture-in-picture draws them, for the picture it
+ * shows. The factory mask is a centre square, which cuts a portrait camera (a 1080x1920 DJI
+ * Pocket) to its middle: head and shoulders lost. So while no one has chosen a mask, a camera
+ * taller than it is wide keeps its own shape, "rectangle" at that proportion's own rounding.
+ * Anything the project or the clip stored (square, circle, a tuned roundness, a preset's mask)
+ * wins as it stands, and so does every other layout, which places its camera by its own rules.
+ *
+ * `camera` is the camera's own upright picture, UNCROPPED: a legacy camera crop can be narrower
+ * than a landscape camera (0.3 of its width by all of its height), and judged on that box a
+ * landscape camera with no mask would leave the square it has always had. The box the layout is
+ * made from stays the cropped one (`webcamBoxSourceSize`); only the portrait test reads this.
+ */
+export function resolveWebcamMask(
+	mask: { shape: WebcamMask; roundness: number; chosen: boolean },
+	camera: { width: number; height: number } | null | undefined,
+	layoutPreset: string,
+): { shape: WebcamMask; roundness: number } {
+	const portrait = !!camera && camera.width > 0 && camera.height > camera.width;
+	if (mask.chosen || !portrait || layoutPreset !== "picture-in-picture") {
+		return { shape: mask.shape, roundness: mask.roundness };
+	}
+	return { shape: "rectangle", roundness: DEFAULT_WEBCAM_ROUNDNESS.rectangle };
 }
 
 export interface ProjectAppearanceDefaults {
@@ -234,6 +268,9 @@ export interface ProjectAppearanceDefaults {
 	webcamMargin: number;
 	/** Opacity of the camera's drop shadow, percent. */
 	webcamShadow: number;
+	/** The stroke around the camera, tenths of a percent of the frame's short side (0: none). */
+	webcamBorder: number;
+	webcamBorderColor: string;
 	/** "Camera over screen": the camera's own padding, in percent of the frame's width. */
 	webcamPadLeft: number;
 	webcamPadRight: number;
@@ -306,6 +343,8 @@ export const DEFAULT_PROJECT_APPEARANCE: ProjectAppearanceDefaults = {
 	freeCamWidth: 20,
 	webcamMargin: 2,
 	webcamShadow: 35,
+	webcamBorder: 0,
+	webcamBorderColor: "#ffffff",
 	webcamPadLeft: 0,
 	webcamPadRight: 0,
 	webcamPadBottom: 0,
@@ -369,6 +408,7 @@ export const SETTING_BOUNDS = {
 	freeCamWidth: [5, 100],
 	webcamMargin: [0, 20],
 	webcamShadow: [0, 100],
+	webcamBorder: [0, 30],
 	webcamPadLeft: [0, 25],
 	webcamPadRight: [0, 25],
 	webcamPadBottom: [0, 25],

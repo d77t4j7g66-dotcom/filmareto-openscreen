@@ -6,7 +6,8 @@ cd "$(dirname "$0")/.."
 CHANNEL="${1:?stable or beta}"
 FILES=(electron-builder.json5 package.json electron/about.ts electron/file-update.ts
   packaging/dev-install.sh packaging/make-pkg.sh
-  scripts/build-teleprompter-helper.sh electron/native/teleprompter/Info.plist)
+  scripts/build-teleprompter-helper.sh scripts/build-spell-helper.sh
+  electron/native/teleprompter/Info.plist)
 perl -pi -e 's/Filmareto OpenScreen Beta/Filmareto OpenScreen/g; s/com\.filmareto\.openscreen\.beta/com.filmareto.openscreen/g; s/Filmareto-OpenScreen-Beta-/Filmareto-OpenScreen-/g' "${FILES[@]}"
 if [ "$CHANNEL" = beta ]; then
   # Only the lines that name this copy of the app. The usage strings and the helper's id follow.

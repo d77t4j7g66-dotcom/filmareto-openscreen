@@ -5,20 +5,17 @@
 // transcript, read through this panel's settings. So every control here changes
 // how the transcript is *shown* — never what it says.
 //
-// The one exception is the translation row, and even that is additive: a
-// translation is stored beside the transcript, keyed by segment id, and picking
-// "Original" goes straight back to the SSOT text.
+// There is no translation row any more: a project made before the looks may still hold a translation
+// in its file, and it keeps drawing it until a look is chosen, but the pane neither offers nor
+// switches one. Choosing a look goes back to the transcript's own words.
 
-import { Captions as CaptionsIcon, Languages, Loader2, Trash2, X } from "lucide-react";
-import { useMemo, useState } from "react";
+import { Captions as CaptionsIcon, Loader2, Trash2, X } from "lucide-react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { toast } from "sonner";
 import { Tooltip, TooltipProvider } from "@/components/ui/tooltip";
 import { useScopedT } from "@/contexts/I18nContext";
-import type {
-	CaptionAnchorH,
-	CaptionAnchorV,
-	CaptionPlate,
-	CaptionStyleId,
-} from "@/lib/ai-edition/captions";
+import { measureTextBlock } from "@/lib/ai-edition/annotations/placement";
+import type { CaptionAnchorH, CaptionAnchorV, CaptionPlate } from "@/lib/ai-edition/captions";
 import {
 	CAPTION_FONT_SIZE_MAX,
 	CAPTION_FONT_SIZE_MIN,
@@ -26,30 +23,35 @@ import {
 	CAPTION_INSET_Y_MAX,
 	CAPTION_PLATE_OPACITY_MAX,
 	CAPTION_PLATE_OPACITY_MIN,
-	CAPTION_STYLE_GROUPS,
 	captionPlateOf,
 	captionPlatePatch,
 	captionStyleOf,
-	captionStylePatch,
+	captionTextPlate,
 	DEFAULT_CAPTION_SETTINGS,
 	insightKey,
 	patchCaptionSettings,
 	resolveCaptionLane,
-	untranslatedUnits,
 	withCaptionInsights,
 } from "@/lib/ai-edition/captions";
+import { suggestCaptionEmphasis } from "@/lib/ai-edition/captions/emphasis/ops";
+import { CAPTION_LANDSCAPE_ASPECT } from "@/lib/ai-edition/captions/limits";
 import {
-	deleteCaptionTemplate,
-	readCaptionTemplates,
-	saveCaptionTemplate,
-} from "@/lib/ai-edition/captions/myTemplates";
+	CAPTION_MAX_CHARS_PER_LINE_MAX,
+	CAPTION_MAX_CHARS_PER_LINE_MIN,
+	captionUsesLineEngine,
+} from "@/lib/ai-edition/captions/settings";
 import {
 	CAPTION_WORDS_PER_LINE_MAX,
 	CAPTION_WORDS_PER_LINE_MIN,
 } from "@/lib/ai-edition/captions/wordsPerLine";
 import { resolveAspectRatioValue } from "@/lib/ai-edition/document/outputFormat";
 import { setDocumentWordText } from "@/lib/ai-edition/document/transcript";
+import { builtInLook } from "@/lib/ai-edition/looks/catalog";
+import { LOOK_FONT_NAME_MAX, lookFontName } from "@/lib/ai-edition/looks/fontName";
+import { greekFontFamilies, LOOK_BOUNDS } from "@/lib/ai-edition/looks/model";
+import { lookKindForAspect, readProjectLook } from "@/lib/ai-edition/looks/read";
 import { getEditorSettings } from "@/lib/ai-edition/store/editorSettings";
+import { usePreviewGuides } from "@/lib/ai-edition/store/previewGuides";
 import { useProjectStore } from "@/lib/ai-edition/store/projectStore";
 import {
 	useAssetTranscriptions,
@@ -59,35 +61,22 @@ import { useCaptions } from "@/lib/ai-edition/store/useCaptions";
 import { lanePlacements } from "@/lib/ai-edition/timeline/aggregated-transcript";
 import { removedRawSpans } from "@/lib/ai-edition/timeline/programme-time";
 import { firstTimelineBusyView } from "@/lib/ai-edition/transcription/status";
-import { getAssetPath } from "@/lib/assetPath";
 import { TEXT_FONT_FAMILIES } from "@/lib/textFonts";
 import { nativeBridgeClient } from "@/native";
 import type { AiEditionCaptionReadResult } from "@/native/contracts";
+import { CaptionLinesSection } from "./captions/CaptionLinesSection";
+import { applyLookToProjectGraphics } from "./captions/captionEdits";
+import { EmphasisCustomize, EmphasisSection } from "./captions/EmphasisSection";
+import { GraphicsSection } from "./captions/GraphicsSection";
+import { HooksSection } from "./captions/HooksSection";
+import { LooksSection } from "./captions/LooksSection";
+import { MotionSection } from "./captions/MotionSection";
+import { TranscriptionModelToggle } from "./captions/TranscriptionModelToggle";
 import styles from "./NewEditorShell.module.css";
 import { ChoiceRow, SliderCell, Toggle } from "./RightPanes";
 import { TextColorField } from "./TextColorField";
 import { useTranscriptionLabel } from "./TranscriptionStatus";
 import { transcriptionBusyLabel } from "./transcriptionBusyLabel";
-
-/** Offered as translation targets. Codes double as the storage key. */
-const TRANSLATION_LANGUAGES: ReadonlyArray<{ code: string; label: string }> = [
-	{ code: "en", label: "English" },
-	{ code: "el", label: "Ελληνικά" },
-	{ code: "fr", label: "Français" },
-	{ code: "es", label: "Español" },
-	{ code: "de", label: "Deutsch" },
-	{ code: "it", label: "Italiano" },
-	{ code: "pt", label: "Português" },
-	{ code: "nl", label: "Nederlands" },
-	{ code: "pl", label: "Polski" },
-	{ code: "tr", label: "Türkçe" },
-	{ code: "ru", label: "Русский" },
-	{ code: "ar", label: "العربية" },
-	{ code: "hi", label: "हिन्दी" },
-	{ code: "ja", label: "日本語" },
-	{ code: "ko", label: "한국어" },
-	{ code: "zh", label: "中文" },
-];
 
 const CAPTION_ANCHORS = (["top", "bottom"] as const).flatMap((v) =>
 	(["left", "center", "right"] as const).map((h) => [v, h] as const),
@@ -129,23 +118,53 @@ function captionAnchorIcon(v: CaptionAnchorV, h: CaptionAnchorH) {
 	);
 }
 
-export function CaptionsPane({ onClose }: { onClose?: () => void } = {}) {
+export function CaptionsPane({
+	onClose,
+	onSeek,
+	busyAssetIds,
+}: {
+	onClose?: () => void;
+	/** Takes seconds on the ruler: a click on a line's time in the list goes there. */
+	onSeek?: (sec: number) => void;
+	/** Assets whose transcript is being rewritten: their lines show as plain text. */
+	busyAssetIds?: readonly string[];
+} = {}) {
 	const t = useScopedT("settings");
 	const te = useScopedT("editor");
 	const tc = useScopedT("common");
-	const {
-		settings,
-		translations,
-		cues,
-		hasDocument,
-		hasTranscript,
-		set,
-		setLive,
-		commit,
-		saveTranslation,
-		deleteTranslation,
-	} = useCaptions();
+	const { settings, cues, hasDocument, hasTranscript, set, setLive, commit, chooseLook } =
+		useCaptions();
 	const document = useProjectStore((s) => s.document);
+	// "Apply look to graphics": one edit through the pane's queue; the toast says what it did.
+	const applyingGraphics = useRef(false);
+	const applyToGraphics = async () => {
+		if (applyingGraphics.current) return;
+		applyingGraphics.current = true;
+		try {
+			const counts = await applyLookToProjectGraphics({
+				measure: measureTextBlock,
+				// A press that changes nothing says so, instead of looking like a broken button.
+				onNothing: () => toast.info(t("captions.looks.applyNothing")),
+			});
+			if (!counts) return;
+			const dressed = counts.titles + counts.pips + counts.arrows + counts.keycapsRedrawn;
+			toast.success(
+				dressed === 1
+					? t("captions.looks.appliedOne")
+					: t("captions.looks.appliedMany", { count: dressed }),
+				counts.keycapsLeft > 0
+					? {
+							description:
+								counts.keycapsLeft === 1
+									? t("captions.looks.keycapsLeftOne")
+									: t("captions.looks.keycapsLeftMany", { count: counts.keycapsLeft }),
+						}
+					: undefined,
+			);
+		} finally {
+			applyingGraphics.current = false;
+		}
+	};
 	const saveDocument = useProjectStore((s) => s.saveDocument);
 	// Captions are a view of the transcript, and the transcript arrives on its
 	// own (transcriptionStore's background pass). The pane reads that state
@@ -172,19 +191,73 @@ export function CaptionsPane({ onClose }: { onClose?: () => void } = {}) {
 	const silentMedia = gate.state === "blocked" && gate.reason === "no-audio";
 	const engineError = gate.state === "blocked" && gate.reason === "failed" ? gate.message : null;
 
-	const [target, setTarget] = useState<string>("en");
-	const [styleGroup, setStyleGroup] = useState<string>(CAPTION_STYLE_GROUPS[0].id);
-	const [myTemplates, setMyTemplates] = useState(readCaptionTemplates);
-	const [templateName, setTemplateName] = useState("");
+	const safeFrame = usePreviewGuides((s) => s.safeFrame);
+	const setSafeFrame = usePreviewGuides((s) => s.setSafeFrame);
 	const [reading, setReading] = useState(false);
 	const [readNote, setReadNote] = useState<string | null>(null);
 	const [readFailed, setReadFailed] = useState(false);
-	const currentStyle = captionStyleOf(settings);
+	// Claude Code is signed out or its login expired: the note offers the sign-in, and goes away by
+	// itself once the user is back from the browser signed in.
+	const [signedOut, setSignedOut] = useState(false);
+	useEffect(() => {
+		if (!signedOut) return;
+		const recheck = async () => {
+			const status = await window.electronAPI.claudeStatus?.();
+			if (status?.signedIn) {
+				setSignedOut(false);
+				setReadNote(null);
+				setReadFailed(false);
+			}
+		};
+		window.addEventListener("focus", recheck);
+		return () => window.removeEventListener("focus", recheck);
+	}, [signedOut]);
 	const frameAspect = document
 		? resolveAspectRatioValue(document, getEditorSettings(document).aspectRatio)
 		: 16 / 9;
-	const [translating, setTranslating] = useState(false);
-	const [translateError, setTranslateError] = useState<string | null>(null);
+	// The look as the project stores it, and where it keeps the caption for this shape of frame. The
+	// Position controls show THIS, not what `getCaptionSettings` hands the renderer: that one is
+	// raised and narrowed to keep the caption inside the safe frame, and a slider that read it would
+	// show 26.1 for a Position of 25 and write the raised value back on the first touch.
+	const projectLook = useMemo(() => readProjectLook(document), [document]);
+	const lookKind = lookKindForAspect(frameAspect);
+	const place = projectLook?.positions[lookKind] ?? null;
+	const anchorV = place?.anchorV ?? settings.anchorV;
+	const anchorH = place?.anchorH ?? settings.anchorH;
+	const insetY = place?.insetY ?? settings.insetY;
+	const insetX = place?.insetX ?? settings.insetX;
+	// A portrait Position never goes below y 1440 (25), a landscape one reaches the edge (0).
+	const insetYMin = projectLook ? LOOK_BOUNDS.insetY[lookKind][0] : 0;
+	// What a reset returns to on a project with a look: the catalog look of the same id, so a portrait
+	// look is not dropped to the edge of the frame and a look of 39 px is not reset to the old 48. An
+	// own look has no catalog look, so no reset button; a project with no look keeps the old defaults.
+	const catalogLook = useMemo(
+		() => (projectLook ? builtInLook(projectLook.id) : null),
+		[projectLook],
+	);
+	const catalogPlace = catalogLook?.positions[lookKind];
+	const insetYDefault = projectLook ? catalogPlace?.insetY : DEFAULT_CAPTION_SETTINGS.insetY;
+	const insetXDefault = projectLook ? catalogPlace?.insetX : DEFAULT_CAPTION_SETTINGS.insetX;
+	const fontSizeDefault = projectLook
+		? catalogLook?.subtitle.fontSize
+		: DEFAULT_CAPTION_SETTINGS.fontSize;
+	const plateOpacityDefault = projectLook
+		? catalogLook
+			? Math.round(catalogLook.subtitle.backgroundOpacity * 100)
+			: undefined
+		: Math.round(DEFAULT_CAPTION_SETTINGS.backgroundOpacity * 100);
+	const lettersDefault = projectLook
+		? catalogLook?.lines.maxCharsPerLine
+		: DEFAULT_CAPTION_SETTINGS.maxCharsPerLine;
+	const maxWordsDefault = projectLook
+		? catalogLook?.lines.maxWordsPerLine
+		: DEFAULT_CAPTION_SETTINGS.maxWordsPerLine;
+	// The families a look may name: the nineteen of an old project, less the four with no Greek.
+	const fontFamilies = projectLook ? greekFontFamilies() : TEXT_FONT_FAMILIES;
+	// A font from this Mac is a name the app does not ship; a look that names one that ships has none.
+	const lookFont = projectLook?.subtitle.fontFamily;
+	const macFont =
+		lookFont && !(TEXT_FONT_FAMILIES as readonly string[]).includes(lookFont) ? lookFont : "";
 
 	// Documents made by the old "generate captions" flow carry caption text as
 	// real annotations. They'd now render *on top of* the derived layer, so the
@@ -196,57 +269,6 @@ export function CaptionsPane({ onClose }: { onClose?: () => void } = {}) {
 
 	const disabled = !hasDocument;
 	const plate = captionPlateOf(settings);
-	const languageOptions = useMemo(() => Object.values(translations), [translations]);
-
-	const handleTranslate = async () => {
-		const doc = useProjectStore.getState().document;
-		if (!doc) return;
-		const label = TRANSLATION_LANGUAGES.find((l) => l.code === target)?.label ?? target;
-		setTranslating(true);
-		setTranslateError(null);
-		try {
-			// Only the assets actually on the timeline, and only the units that aren't
-			// translated yet — a re-run after adding footage costs just the new
-			// material instead of the whole video. Units, not segments: a Whisper
-			// transcript is one segment per word, and translating single words gives
-			// nonsense in any language that reorders or agrees differently.
-			const assetIds = new Set(doc.timeline.clips.map((c) => c.assetId));
-			let translatedAny = false;
-			for (const transcript of doc.transcripts) {
-				if (!assetIds.has(transcript.assetId)) continue;
-				const pending = untranslatedUnits(transcript, translations, target);
-				if (pending.length === 0) {
-					translatedAny = true;
-					continue;
-				}
-				const result = await nativeBridgeClient.aiEdition.translateCaptions({
-					segments: pending.map((s) => ({ id: s.id, text: s.text })),
-					targetLanguage: label,
-					sourceLanguage: transcript.language,
-				});
-				if (Object.keys(result.segments).length > 0) {
-					await saveTranslation({
-						language: target,
-						label,
-						assetId: transcript.assetId,
-						segments: result.segments,
-						model: result.model,
-					});
-					translatedAny = true;
-				}
-				if (!result.success) {
-					setTranslateError(result.error ?? t("captions.translateFailed"));
-					return;
-				}
-			}
-			if (translatedAny) await set({ language: target, enabled: true });
-			else setTranslateError(t("captions.noTranscript"));
-		} catch (error) {
-			setTranslateError(error instanceof Error ? error.message : String(error));
-		} finally {
-			setTranslating(false);
-		}
-	};
 
 	/** One pass of Claude over the words as they were spoken: one undo step. */
 	const handleClaudeRead = async () => {
@@ -255,6 +277,7 @@ export function CaptionsPane({ onClose }: { onClose?: () => void } = {}) {
 		setReading(true);
 		setReadNote(null);
 		setReadFailed(false);
+		setSignedOut(false);
 		try {
 			// The words the captions are read from, on either lane.
 			const placements = lanePlacements(
@@ -273,7 +296,10 @@ export function CaptionsPane({ onClose }: { onClose?: () => void } = {}) {
 					words.map((word) => ({ at: insightKey(word.startSec), text: word.text })),
 				);
 				if (!result.success) {
-					failure = result.error ?? t("captions.claudeReadFailed");
+					failure = result.signedOut
+						? t("captions.claudeSignedOut")
+						: (result.error ?? t("captions.claudeReadFailed"));
+					setSignedOut(result.signedOut === true);
 					break;
 				}
 				reads.push({ assetId, result });
@@ -298,6 +324,16 @@ export function CaptionsPane({ onClose }: { onClose?: () => void } = {}) {
 				counts.emoji += Object.keys(result.emoji).length;
 			}
 			if (reads.length > 0) {
+				// What Claude marked as key feeds the emphasis suggestions of a project with a look, in the
+				// same undo step. They are suggestions: nothing is drawn until the user keeps them.
+				// Optional: a failure here must not lose what Claude read (keys, emoji, fixes).
+				if (readProjectLook(next)) {
+					try {
+						next = suggestCaptionEmphasis(next);
+					} catch (error) {
+						console.warn("[captions] emphasis suggestions failed:", error);
+					}
+				}
 				// Asked for and found: show them, in the same undo step.
 				if (counts.emoji > 0) next = patchCaptionSettings(next, { emoji: true }, frameAspect);
 				await saveDocument(next, { history: true });
@@ -370,9 +406,27 @@ export function CaptionsPane({ onClose }: { onClose?: () => void } = {}) {
 					scrollbarColor: "var(--border) transparent",
 				}}
 			>
+				{/* The lines first, then the script that spells them: what the captions SAY comes before
+				    how they look. Its own section, so that the playhead it follows re-renders it and
+				    not this pane. */}
+				{hasDocument ? (
+					<>
+						<CaptionLinesSection
+							settings={settings}
+							hasTranscript={hasTranscript}
+							busyAssetIds={busyAssetIds}
+							onSeek={onSeek}
+						/>
+						{/* The larger Whisper model: its own row under the script box (not inside the
+						    section, which re-renders with the playhead). */}
+						<TranscriptionModelToggle />
+					</>
+				) : null}
+
 				<div className={styles.paneRow}>
 					<span className={styles.label}>{t("captions.show")}</span>
 					<Toggle
+						ariaLabel={t("captions.show")}
 						checked={settings.enabled}
 						disabled={disabled || !hasTranscript}
 						onChange={(next) => void set({ enabled: next })}
@@ -474,10 +528,21 @@ export function CaptionsPane({ onClose }: { onClose?: () => void } = {}) {
 					</div>
 				) : null}
 
-				{/* ── Style ──────────────────────────────────────────────── */}
-				{/* Named looks first: each sets font, size, colour, light and how words move together.
-				    Tuning anything below leaves none selected. */}
-				<div className={styles.sectionLabel}>{t("captions.style")}</div>
+				{/* ── Look ───────────────────────────────────────────────── */}
+				{/* The one look that dresses the subtitles of the video: chosen here, and nowhere else.
+				    Tuning anything below changes the look's copy on this project, not the look. */}
+				<LooksSection
+					projectLook={projectLook}
+					legacyStyle={captionStyleOf(settings)}
+					hasDocument={hasDocument}
+					onChoose={(look) => void chooseLook(look)}
+					onApplyToGraphics={() => void applyToGraphics()}
+				/>
+				<MotionSection />
+				<HooksSection onSeek={onSeek} />
+				<EmphasisSection />
+				<GraphicsSection onSeek={onSeek} />
+				{/* What Claude adds to the captions, and the two guards, under the looks. */}
 				<div
 					style={{
 						margin: "0 var(--sp-4) 12px",
@@ -486,98 +551,6 @@ export function CaptionsPane({ onClose }: { onClose?: () => void } = {}) {
 						gap: 10,
 					}}
 				>
-					<div
-						role="tablist"
-						aria-label={t("captions.style")}
-						style={{ display: "flex", flexWrap: "wrap", gap: 4 }}
-					>
-						{[
-							...(myTemplates.length > 0 ? ["mine"] : []),
-							...CAPTION_STYLE_GROUPS.map((g) => g.id),
-						].map((id) => (
-							<button
-								key={id}
-								type="button"
-								role="tab"
-								aria-selected={styleGroup === id}
-								onClick={() => setStyleGroup(id)}
-								style={{
-									padding: "3px 9px",
-									borderRadius: 999,
-									border: "1px solid var(--border)",
-									background: styleGroup === id ? "var(--accent)" : "transparent",
-									color: styleGroup === id ? "#fff" : "var(--fg-2)",
-									font: "500 11.5px var(--font-body)",
-									cursor: "pointer",
-								}}
-							>
-								{t(`captions.styleGroups.${id}`)}
-							</button>
-						))}
-					</div>
-					{styleGroup === "mine" ? (
-						<div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-							{myTemplates.map((template) => (
-								<div key={template.name} style={{ display: "flex", gap: 4, alignItems: "center" }}>
-									<button
-										type="button"
-										disabled={disabled}
-										onClick={() => void set(template.settings)}
-										style={{ ...selectStyle, flex: 1, textAlign: "left" }}
-									>
-										{template.name}
-									</button>
-									<button
-										type="button"
-										aria-label={t("captions.deleteTemplate", { name: template.name })}
-										onClick={() => setMyTemplates(deleteCaptionTemplate(template.name))}
-										style={{ ...selectStyle, minWidth: 32, padding: 0, textAlign: "center" }}
-									>
-										×
-									</button>
-								</div>
-							))}
-						</div>
-					) : (
-						<div
-							role="group"
-							aria-label={t(`captions.styleGroups.${styleGroup}`)}
-							style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}
-						>
-							{(CAPTION_STYLE_GROUPS.find((g) => g.id === styleGroup)?.styles ?? []).map((id) => (
-								<CaptionStyleTile
-									key={id}
-									id={id}
-									label={t(`captions.styles.${id}`)}
-									selected={currentStyle === id}
-									disabled={disabled}
-									onPick={() => void set(captionStylePatch(id, frameAspect))}
-								/>
-							))}
-						</div>
-					)}
-					<form
-						style={{ display: "flex", gap: 4 }}
-						onSubmit={(event) => {
-							event.preventDefault();
-							const name = templateName.trim();
-							if (!name) return;
-							setMyTemplates(saveCaptionTemplate(name, settings));
-							setTemplateName("");
-							setStyleGroup("mine");
-						}}
-					>
-						<input
-							value={templateName}
-							onChange={(event) => setTemplateName(event.target.value)}
-							placeholder={t("captions.templateName")}
-							aria-label={t("captions.templateName")}
-							style={{ ...selectStyle, flex: 1, minWidth: 0, cursor: "text" }}
-						/>
-						<button type="submit" disabled={!templateName.trim()} style={selectStyle}>
-							{t("captions.saveTemplate")}
-						</button>
-					</form>
 					<button
 						type="button"
 						disabled={disabled || !hasTranscript || reading}
@@ -603,6 +576,20 @@ export function CaptionsPane({ onClose }: { onClose?: () => void } = {}) {
 						>
 							{readNote}
 						</p>
+					) : null}
+					{signedOut ? (
+						<button
+							type="button"
+							onClick={() => void window.electronAPI.claudeSignIn?.()}
+							style={{
+								...selectStyle,
+								display: "inline-flex",
+								alignItems: "center",
+								justifyContent: "center",
+							}}
+						>
+							{t("captions.claudeSignIn")}
+						</button>
 					) : null}
 					<div
 						style={{
@@ -638,92 +625,6 @@ export function CaptionsPane({ onClose }: { onClose?: () => void } = {}) {
 					</div>
 				</div>
 
-				{/* ── Language ───────────────────────────────────────────── */}
-				<div className={styles.sectionLabel}>{t("captions.translate")}</div>
-				{/* Only once there is a translation to switch to: alone, "Original" would be a
-				    button that changes nothing. */}
-				{languageOptions.length > 0 ? (
-					<div className={`${styles.field} ${styles.fieldStack}`}>
-						<span className={styles.fieldLabel}>{t("captions.displayLanguage")}</span>
-						<ChoiceRow<string>
-							label={t("captions.displayLanguage")}
-							columns={2}
-							options={[
-								{ value: "", label: t("captions.original") },
-								...languageOptions.map((entry) => ({ value: entry.language, label: entry.label })),
-							]}
-							value={settings.language ?? ""}
-							disabled={disabled}
-							onChange={(language) => void set({ language: language || null })}
-						/>
-					</div>
-				) : null}
-
-				<div
-					style={{
-						margin: "0 var(--sp-4) 12px",
-						display: "flex",
-						alignItems: "center",
-						gap: 8,
-					}}
-				>
-					<select
-						value={target}
-						disabled={disabled || translating}
-						onChange={(e) => setTarget(e.target.value)}
-						style={{ ...selectStyle, flex: 1, minWidth: 0 }}
-					>
-						{TRANSLATION_LANGUAGES.map((language) => (
-							<option key={language.code} value={language.code}>
-								{language.label}
-							</option>
-						))}
-					</select>
-					<button
-						type="button"
-						className={`${styles.btn} ${styles.btnSecondary}`}
-						style={{ flexShrink: 0 }}
-						disabled={disabled || translating || !hasTranscript}
-						onClick={() => void handleTranslate()}
-						title={t("captions.translateHint")}
-					>
-						{translating ? <Loader2 size={13} className="animate-spin" /> : <Languages size={13} />}
-						{translating ? t("captions.translating") : t("captions.translate")}
-					</button>
-				</div>
-				{settings.language ? (
-					<button
-						type="button"
-						className={`${styles.btn} ${styles.btnSecondary}`}
-						style={{ margin: "0 var(--sp-4) 12px" }}
-						disabled={disabled}
-						onClick={() => void deleteTranslation(settings.language as string)}
-					>
-						<Trash2 size={13} />
-						{t("captions.deleteTranslation")}
-					</button>
-				) : null}
-				{translateError ? (
-					<p
-						style={{
-							margin: "0 var(--sp-4) 12px",
-							font: "400 11.5px/1.5 var(--font-body)",
-							color: "var(--danger)",
-						}}
-					>
-						{translateError}
-					</p>
-				) : null}
-				<p
-					style={{
-						margin: "0 var(--sp-4) 14px",
-						font: "400 11px/1.5 var(--font-body)",
-						color: "var(--muted)",
-					}}
-				>
-					{t("captions.translationIsNonDestructive")}
-				</p>
-
 				{/* ── Customise ─────────────────────────────────────────── */}
 				{/* The detailed look controls, folded behind the named styles above: still one
 				    click away, never the first thing to read. */}
@@ -734,13 +635,13 @@ export function CaptionsPane({ onClose }: { onClose?: () => void } = {}) {
 					<div className={styles.sectionLabel}>{t("captions.text")}</div>
 					<div className={`${styles.field} ${styles.fieldStack}`}>
 						<span className={styles.fieldLabel}>{t("captions.font")}</span>
-						{/* Only the families the compositor ships: it never reads the machine's
-						    installed fonts, so any other name would draw a fallback. Each button is a
-						    specimen, in the face it picks. */}
+						{/* Only the families the compositor ships, and on a project with a look only the ones
+						    with Greek: any other name would draw a fallback. A font from this Mac is typed
+						    below. Each button is a specimen, in the face it picks. */}
 						<ChoiceRow<string>
 							label={t("captions.font")}
 							columns={2}
-							options={TEXT_FONT_FAMILIES.map((font) => ({
+							options={fontFamilies.map((font) => ({
 								value: font,
 								label: font,
 								icon: <span style={{ fontFamily: font }}>{font}</span>,
@@ -752,6 +653,20 @@ export function CaptionsPane({ onClose }: { onClose?: () => void } = {}) {
 							onChange={(fontFamily) => void set({ fontFamily })}
 						/>
 					</div>
+					{projectLook ? (
+						<div className={`${styles.field} ${styles.fieldStack}`}>
+							<span className={styles.fieldLabel}>{t("captions.looks.macFont")}</span>
+							{/* Only writes the name. Whether the machine has it, and what is drawn if not, is the
+							    Look block's note, which follows the look's font. */}
+							<MacFontField
+								label={t("captions.looks.macFont")}
+								value={macFont}
+								current={projectLook.subtitle.fontFamily}
+								disabled={disabled}
+								onApply={(fontFamily) => void set({ fontFamily })}
+							/>
+						</div>
+					) : null}
 					<div className={styles.paneRow}>
 						<span className={styles.label}>{t("captions.bold")}</span>
 						<Toggle
@@ -766,7 +681,7 @@ export function CaptionsPane({ onClose }: { onClose?: () => void } = {}) {
 							value={settings.fontSize}
 							min={CAPTION_FONT_SIZE_MIN}
 							max={CAPTION_FONT_SIZE_MAX}
-							defaultValue={DEFAULT_CAPTION_SETTINGS.fontSize}
+							defaultValue={fontSizeDefault}
 							suffix="px"
 							disabled={disabled}
 							onChange={(v) => setLive({ fontSize: v })}
@@ -812,12 +727,13 @@ export function CaptionsPane({ onClose }: { onClose?: () => void } = {}) {
 						<TextColorField
 							label={t("captions.textColor")}
 							value={settings.color}
-							plate={settings.backgroundEnabled ? settings.backgroundColor : "transparent"}
+							plate={captionTextPlate(settings, projectLook !== null)}
 							disabled={disabled}
 							onChange={(color) => setLive({ color })}
 							onCommit={() => void commit()}
 						/>
 					</div>
+					<EmphasisCustomize />
 
 					{/* ── Background ─────────────────────────────────────────── */}
 					{/* Named plates, like the annotation pane's: the plate choice alone turns it on
@@ -849,7 +765,7 @@ export function CaptionsPane({ onClose }: { onClose?: () => void } = {}) {
 								value={Math.round(settings.backgroundOpacity * 100)}
 								min={CAPTION_PLATE_OPACITY_MIN * 100}
 								max={CAPTION_PLATE_OPACITY_MAX * 100}
-								defaultValue={Math.round(DEFAULT_CAPTION_SETTINGS.backgroundOpacity * 100)}
+								defaultValue={plateOpacityDefault}
 								suffix="%"
 								disabled={disabled}
 								onChange={(v) => setLive({ backgroundOpacity: v / 100 })}
@@ -865,6 +781,18 @@ export function CaptionsPane({ onClose }: { onClose?: () => void } = {}) {
 				    against that invisible band, and a text alignment fighting the offset for
 				    the same visual outcome. */}
 				<div className={styles.sectionLabel}>{t("captions.position")}</div>
+				{/* A preview guide, not a setting: session state, drawn over the preview only and
+				    only on a portrait frame. */}
+				<div className={styles.paneRow}>
+					<span className={styles.label}>{t("captions.safeFrame")}</span>
+					<Toggle
+						ariaLabel={t("captions.safeFrame")}
+						tooltip={t("captions.safeFrameHint")}
+						checked={safeFrame}
+						disabled={disabled || frameAspect >= CAPTION_LANDSCAPE_ASPECT}
+						onChange={setSafeFrame}
+					/>
+				</div>
 				{/* Same 3-column picker as the camera position, minus the middle row: a
 				    caption is anchored to the top or bottom edge, never the centre. */}
 				<div style={{ padding: "0 var(--sp-4) 12px" }}>
@@ -876,25 +804,25 @@ export function CaptionsPane({ onClose }: { onClose?: () => void } = {}) {
 							label: t(CAPTION_ANCHOR_KEYS[`${v}-${h}`]),
 							icon: captionAnchorIcon(v, h),
 						}))}
-						value={`${settings.anchorV}-${settings.anchorH}`}
+						value={`${anchorV}-${anchorH}`}
 						disabled={disabled}
 						onChange={(key) => {
-							const [anchorV, anchorH] = key.split("-") as [CaptionAnchorV, CaptionAnchorH];
-							void set({ anchorV, anchorH });
+							const [nextV, nextH] = key.split("-") as [CaptionAnchorV, CaptionAnchorH];
+							void set({ anchorV: nextV, anchorH: nextH });
 						}}
 					/>
 				</div>
 				<div className={styles.sliderGrid}>
 					<SliderCell
 						label={
-							settings.anchorV === "bottom"
+							anchorV === "bottom"
 								? t("captions.distanceFromBottom")
 								: t("captions.distanceFromTop")
 						}
-						value={settings.insetY}
-						min={0}
+						value={insetY}
+						min={insetYMin}
 						max={CAPTION_INSET_Y_MAX}
-						defaultValue={DEFAULT_CAPTION_SETTINGS.insetY}
+						defaultValue={insetYDefault}
 						step={0.5}
 						decimals={1}
 						suffix="%"
@@ -906,18 +834,18 @@ export function CaptionsPane({ onClose }: { onClose?: () => void } = {}) {
 
 				{/* Centre has no edge to measure from, so the control is ABSENT rather than
 				    disabled — a dead slider reads as a bug. */}
-				{settings.anchorH === "center" ? null : (
+				{anchorH === "center" ? null : (
 					<div className={styles.sliderGrid}>
 						<SliderCell
 							label={
-								settings.anchorH === "left"
+								anchorH === "left"
 									? t("captions.distanceFromLeft")
 									: t("captions.distanceFromRight")
 							}
-							value={settings.insetX}
+							value={insetX}
 							min={0}
 							max={CAPTION_INSET_X_MAX}
-							defaultValue={DEFAULT_CAPTION_SETTINGS.insetX}
+							defaultValue={insetXDefault}
 							step={0.5}
 							decimals={1}
 							suffix="%"
@@ -929,31 +857,72 @@ export function CaptionsPane({ onClose }: { onClose?: () => void } = {}) {
 				)}
 
 				{/* ── Line length ────────────────────────────────────────── */}
-				{/* Two counts on one scale, so two sliders; each stops at the other, so the
-				    minimum never passes the maximum. */}
+				{/* The line rules. Changing one of the three new ones is what moves a project made
+				    before them onto the new rules (`lineRules: "plugin"`); the two word counts are the
+				    old rules' own and change nothing about which are in force. The minimum is the old
+				    grouping's only: the line engine does not read it, so it is not offered there. */}
 				<div className={styles.sectionLabel}>{t("captions.lineLength")}</div>
 				<div className={styles.sliderGrid}>
 					<SliderCell
-						label={t("captions.minWords")}
-						value={settings.minWordsPerLine}
-						min={CAPTION_WORDS_PER_LINE_MIN}
-						max={CAPTION_WORDS_PER_LINE_MAX}
-						defaultValue={DEFAULT_CAPTION_SETTINGS.minWordsPerLine}
+						label={t("captions.lettersPerLine")}
+						value={settings.maxCharsPerLine}
+						min={CAPTION_MAX_CHARS_PER_LINE_MIN}
+						max={CAPTION_MAX_CHARS_PER_LINE_MAX}
+						defaultValue={lettersDefault}
 						showValue
 						disabled={disabled}
-						onChange={(v) => setLive({ minWordsPerLine: Math.min(v, settings.maxWordsPerLine) })}
+						onChange={(v) => setLive({ maxCharsPerLine: v, lineRules: "plugin" })}
 						onCommit={() => void commit()}
 					/>
+					{captionUsesLineEngine(settings) ? null : (
+						<SliderCell
+							label={t("captions.minWords")}
+							value={settings.minWordsPerLine}
+							min={CAPTION_WORDS_PER_LINE_MIN}
+							max={CAPTION_WORDS_PER_LINE_MAX}
+							defaultValue={DEFAULT_CAPTION_SETTINGS.minWordsPerLine}
+							showValue
+							disabled={disabled}
+							onChange={(v) => setLive({ minWordsPerLine: Math.min(v, settings.maxWordsPerLine) })}
+							onCommit={() => void commit()}
+						/>
+					)}
 					<SliderCell
 						label={t("captions.maxWords")}
 						value={settings.maxWordsPerLine}
 						min={CAPTION_WORDS_PER_LINE_MIN}
 						max={CAPTION_WORDS_PER_LINE_MAX}
-						defaultValue={DEFAULT_CAPTION_SETTINGS.maxWordsPerLine}
+						defaultValue={maxWordsDefault}
 						showValue
 						disabled={disabled}
-						onChange={(v) => setLive({ maxWordsPerLine: Math.max(v, settings.minWordsPerLine) })}
+						onChange={(v) =>
+							// The line engine reads only the maximum, and its minimum has no slider: a stored
+							// minimum of 2 must not stop the maximum at 2 ("one word per line").
+							setLive({
+								maxWordsPerLine: captionUsesLineEngine(settings)
+									? v
+									: Math.max(v, settings.minWordsPerLine),
+							})
+						}
 						onCommit={() => void commit()}
+					/>
+				</div>
+				<div className={styles.paneRow}>
+					<span className={styles.label}>{t("captions.keepPunctuation")}</span>
+					<PunctuationField
+						label={t("captions.keepPunctuation")}
+						value={settings.keepPunctuation}
+						disabled={disabled}
+						onApply={(keepPunctuation) => void set({ keepPunctuation, lineRules: "plugin" })}
+					/>
+				</div>
+				<div className={styles.paneRow}>
+					<span className={styles.label}>{t("captions.breakAtPunctuation")}</span>
+					<Toggle
+						ariaLabel={t("captions.breakAtPunctuation")}
+						checked={settings.breakAtPunctuation}
+						disabled={disabled}
+						onChange={(breakAtPunctuation) => void set({ breakAtPunctuation, lineRules: "plugin" })}
 					/>
 				</div>
 			</div>
@@ -961,56 +930,144 @@ export function CaptionsPane({ onClose }: { onClose?: () => void } = {}) {
 	);
 }
 
-/** A style, shown the way it will look: a frame the compositor drew (`scripts/caption-style-thumbs.py`). */
-function CaptionStyleTile({
-	id,
+/**
+ * The punctuation marks a line keeps on screen: a short text field. What is typed is applied when the
+ * field is left or on Enter, trimmed and not otherwise checked, and only when it is not what the
+ * project already says (tabbing through the field must not move a project onto the new rules, or put
+ * an undo step on the stack). The text follows the project when it changes underneath, as an undo does.
+ */
+function PunctuationField({
 	label,
-	selected,
+	value,
 	disabled,
-	onPick,
+	onApply,
 }: {
-	id: CaptionStyleId;
 	label: string;
-	selected: boolean;
+	value: string;
 	disabled: boolean;
-	onPick: () => void;
+	onApply: (next: string) => void;
 }) {
+	const [draft, setDraft] = useState(value);
+	// What the project says as far as this field knows: set the moment a text is applied, so that the
+	// blur that follows Enter finds nothing new, before the saved document has come back in `value`.
+	const applied = useRef(value);
+	useEffect(() => {
+		applied.current = value;
+		setDraft(value);
+	}, [value]);
+	const apply = () => {
+		const next = draft.trim();
+		setDraft(next);
+		if (next === applied.current) return;
+		applied.current = next;
+		onApply(next);
+	};
 	return (
-		<button
-			type="button"
-			aria-label={label}
-			aria-pressed={selected}
+		<input
+			type="text"
+			value={draft}
 			disabled={disabled}
-			onClick={onPick}
-			style={{
-				display: "flex",
-				flexDirection: "column",
-				gap: 6,
-				padding: 0,
-				background: "transparent",
-				border: "none",
-				cursor: disabled ? "default" : "pointer",
-				font: "500 12px var(--font-body)",
-				color: selected ? "var(--accent)" : "var(--fg-2)",
-				textAlign: "center",
+			aria-label={label}
+			spellCheck={false}
+			autoComplete="off"
+			onChange={(event) => setDraft(event.target.value)}
+			onBlur={apply}
+			onKeyDown={(event) => {
+				if (event.key === "Enter") apply();
 			}}
-		>
-			<img
-				src={getAssetPath(`caption-styles/${id}.webp`)}
-				alt=""
-				loading="lazy"
-				style={{
-					width: "100%",
-					aspectRatio: "16 / 9",
-					objectFit: "cover",
-					borderRadius: 10,
-					background: "#16181d",
-					outline: selected ? "2px solid var(--accent)" : "1px solid var(--border)",
-					outlineOffset: selected ? 1 : 0,
+			style={{ ...selectStyle, minWidth: 0, width: 96, textAlign: "center", cursor: "text" }}
+		/>
+	);
+}
+
+/**
+ * A font installed on this Mac, by name: a text field on a project with a look. The same apply
+ * rule as the punctuation field: what is typed is applied when the field is left or on Enter,
+ * trimmed, 1 to 80 characters, and only when it is not the font the look already has (tabbing
+ * through the field must not put an undo step on the stack). A name that is a family the app ships,
+ * in any case, is written as the app spells it. An empty field applies nothing and shows what the
+ * look has again, and so does the look's own font typed again (in any case): the field shows a font
+ * from the Mac, so a shipped one leaves it empty. A font with no Greek is refused with a note: no
+ * look may name one. It carries no style of its own: it sits in a `.field`, whose one field look
+ * (and focus border) the stylesheet owns. The text follows the look when it changes underneath, as
+ * an undo does. What a name may be is `lookFontName`'s rule, the same one the `fontFamily` argument
+ * of setCaptionSettings follows.
+ *
+ * It only writes the name. Whether the machine has the font is asked of `useInstalledFonts` by the
+ * Look block, from the look's font name, and its note says what is drawn in its place.
+ */
+function MacFontField({
+	label,
+	value,
+	current,
+	disabled,
+	onApply,
+}: {
+	label: string;
+	/** What the field shows: the look's font when it is one from the Mac, else empty. */
+	value: string;
+	/** The look's font, whatever it is. */
+	current: string;
+	disabled: boolean;
+	onApply: (next: string) => void;
+}) {
+	const t = useScopedT("settings");
+	const noteId = useId();
+	const [draft, setDraft] = useState(value);
+	// The name last refused, shown until the look's font changes or the next thing is typed.
+	const [refused, setRefused] = useState<string | null>(null);
+	// biome-ignore lint/correctness/useExhaustiveDependencies: `value` and `current` are the triggers, not reads: the text follows the look.
+	useEffect(() => {
+		setDraft(value);
+		setRefused(null);
+	}, [value, current]);
+	const apply = () => {
+		const typed = lookFontName(draft);
+		if ("refusal" in typed) {
+			// An empty field applies nothing; a font with no Greek is refused with a note.
+			if (typed.refusal === "noGreek") setRefused(typed.name);
+			setDraft(value);
+			return;
+		}
+		setRefused(null);
+		if (typed.name === current) {
+			// Not a change: the look already has it. The field shows a font from the Mac (empty for a
+			// shipped one), so it goes back to that, whatever case was typed.
+			setDraft(value);
+			return;
+		}
+		setDraft(typed.name);
+		onApply(typed.name);
+	};
+	return (
+		<>
+			<input
+				type="text"
+				value={draft}
+				disabled={disabled}
+				aria-label={label}
+				aria-describedby={refused ? noteId : undefined}
+				maxLength={LOOK_FONT_NAME_MAX}
+				spellCheck={false}
+				autoComplete="off"
+				onChange={(event) => {
+					setDraft(event.target.value);
+					setRefused(null);
+				}}
+				onBlur={apply}
+				onKeyDown={(event) => {
+					if (event.key === "Enter") apply();
 				}}
 			/>
-			{label}
-		</button>
+			{refused ? (
+				<p
+					id={noteId}
+					style={{ margin: 0, font: "400 11.5px/1.5 var(--font-body)", color: "var(--warn)" }}
+				>
+					{t("captions.looks.macFontNoGreek", { font: refused })}
+				</p>
+			) : null}
+		</>
 	);
 }
 

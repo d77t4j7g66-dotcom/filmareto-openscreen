@@ -1,9 +1,17 @@
 #!/usr/bin/env python3
-"""Draws public/caption-styles/<id>.webp: each caption style as the compositor really draws it.
+"""Draws public/caption-styles/<id>.webp: each TITLE style as the compositor really draws it.
 
-Needs Pillow and numpy. Run after changing a style:
+Only the 25 title styles (TITLE_STYLE_IDS, src/lib/ai-edition/captions/styleCatalog.ts) have an
+image: the Captions pane chooses a look, drawn in the DOM, and the other 38 caption styles lost
+theirs. So the default write mode draws those 25 and nothing else, and --only names that are not
+title styles are refused there (src/lib/ai-edition/captions/styleImages.test.ts fails on a file
+that no title uses).
+
+Needs Pillow and numpy. Run after changing a title style:
     python3 scripts/caption-style-thumbs.py
-With --frame <image> --text "..." --sheet <out.png> it makes a proof sheet on a real frame instead.
+With --sheet <out.png> it makes a proof sheet of ALL the caption styles instead (add --frame <image>
+to lay them on a real frame, --text "..." for the words, --only a,b to pick styles by id), and writes
+no image into public/.
 """
 import argparse, json, os, subprocess, tempfile
 import numpy as np
@@ -16,11 +24,19 @@ ap.add_argument("--cols", type=int, default=8); ap.add_argument("--only", defaul
 a = ap.parse_args()
 tmp = tempfile.mkdtemp()
 looks_path = os.path.join(tmp, "looks.json")
+# The default write mode is for the 25 title styles; a proof sheet may show every style.
+titles_only = not a.sheet
 subprocess.run(["npx", "vitest", "run", "styleThumbs.gen"], cwd=ROOT, check=True, capture_output=True,
-               env=dict(os.environ, CAPTION_THUMBS_OUT=looks_path, CAPTION_THUMBS_TEXT=a.text))
+               env=dict(os.environ, CAPTION_THUMBS_OUT=looks_path, CAPTION_THUMBS_TEXT=a.text,
+                        CAPTION_THUMBS_TITLES_ONLY="1" if titles_only else "0"))
 looks = json.load(open(looks_path))
 if a.only:
-    want = a.only.split(","); looks = [l for l in looks if l["name"] in want]
+    want = a.only.split(",")
+    unknown = [w for w in want if w not in {l["name"] for l in looks}]
+    if unknown:
+        what = "not a title style (only the 25 title styles have an image; --sheet draws any style)" if titles_only else "not a caption style"
+        raise SystemExit("--only: " + ", ".join(unknown) + " is " + what)
+    looks = [l for l in looks if l["name"] in want]
     json.dump(looks, open(looks_path, "w"))
 r = subprocess.run(["cargo", "test", "--lib", "fx_look_sheet", "--", "--ignored", "--nocapture"], cwd=os.path.join(ROOT, "crates/compositor"),
                    env=dict(os.environ, FX_LOOKS=looks_path, FX_OUT=tmp), capture_output=True, text=True)

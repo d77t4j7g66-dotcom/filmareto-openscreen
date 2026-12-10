@@ -4,6 +4,8 @@
 // rapid iteration without the Electron window overhead.
 
 import { PROVIDER_DEFINITIONS } from "../../electron/ai-edition/provider-registry";
+import { checkMyLook, MY_LOOKS_MAX } from "../lib/ai-edition/looks/mine";
+import type { Look } from "../lib/ai-edition/looks/model";
 import { axcutSchemaVersion, migrateRawDocumentToCurrent } from "../lib/ai-edition/schema";
 import {
 	compareStylePresets,
@@ -206,6 +208,21 @@ function createShimElectronAPI() {
 		// in shim mode; the unsubscribe is what the effect's cleanup returns.
 		onAiEditionChatEvent: () => () => undefined,
 		invokeNativeBridge: (req: { domain: string; action: string; payload?: unknown }) => {
+			if (req.domain === "compositor" && req.action === "fontsInstalled") {
+				// A browser tab has no OS to ask which fonts are installed: every name is.
+				const names = (req.payload as { names?: unknown } | undefined)?.names;
+				return Promise.resolve({
+					ok: true,
+					data: {
+						installed: Object.fromEntries(
+							(Array.isArray(names) ? names : [])
+								.filter((name): name is string => typeof name === "string")
+								.map((name) => [name, true]),
+						),
+					},
+					meta: { version: 1, requestId: "shim", timestampMs: Date.now() },
+				});
+			}
 			console.info("[browser-shim] invokeNativeBridge", req.domain, req.action, req.payload);
 			return Promise.resolve({
 				ok: true,
@@ -386,6 +403,15 @@ function createShimBridgeClient() {
 		}
 		return m;
 	};
+	// Own looks: an array in memory (a reload of the tab forgets them), under the same rules as the
+	// store in the main process (`checkMyLook`, the same limit), and every answer a copy, so the
+	// pane behaves the same in a browser tab.
+	let ownLooks: Look[] = [];
+	const copyOfOwnLooks = (): Look[] => JSON.parse(JSON.stringify(ownLooks)) as Look[];
+	const looksRefused = (message: string) =>
+		Promise.reject(
+			new NativeBridgeRequestError({ code: "INVALID_REQUEST", message, retryable: false }),
+		);
 	// Style presets: localStorage stands in for the presets folder, keyed by the same file
 	// base name the real service would use, and re-read on every call as `list` re-reads
 	// the folder. Failures reject with the same `NativeBridgeRequestError` codes the real
@@ -772,15 +798,8 @@ function createShimBridgeClient() {
 					summary: "(browser shim compaction is a no-op)",
 				});
 			},
-			// ponytail: no provider credentials in browser mode, so this reports the
-			// same "configure a provider" failure the real bridge would, rather than
-			// inventing fake translations that would land in the document.
-			translateCaptions: () =>
-				Promise.resolve({
-					success: false,
-					segments: {},
-					error: "Caption translation needs the desktop app's AI provider.",
-				}),
+			// There is no macOS dictionary in a browser tab: nothing is flagged.
+			checkSpelling: () => Promise.resolve({}),
 		},
 		project: {
 			getCurrentContext: () =>
@@ -856,6 +875,26 @@ function createShimBridgeClient() {
 				}),
 			// No folder to open in a browser tab.
 			reveal: () => Promise.resolve({ success: true as const }),
+		},
+		looks: {
+			list: () => Promise.resolve(copyOfOwnLooks()),
+			save: (look: Look) => {
+				const checked = checkMyLook(look);
+				if (!checked.ok) return looksRefused(checked.reason);
+				const at = ownLooks.findIndex((other) => other.id === checked.look.id);
+				if (at === -1 && ownLooks.length >= MY_LOOKS_MAX) {
+					return looksRefused(`There is room for ${MY_LOOKS_MAX} own looks.`);
+				}
+				ownLooks =
+					at === -1
+						? [...ownLooks, checked.look]
+						: ownLooks.map((other, index) => (index === at ? checked.look : other));
+				return Promise.resolve(copyOfOwnLooks());
+			},
+			delete: (id: string) => {
+				ownLooks = ownLooks.filter((look) => look.id !== id);
+				return Promise.resolve(copyOfOwnLooks());
+			},
 		},
 	};
 }

@@ -29,6 +29,10 @@ import {
 	placeAudioTrackInDocument,
 	trackGroupId,
 } from "../../src/lib/ai-edition/document/audioTracks";
+import {
+	rotationOfPicture,
+	withCameraRotation,
+} from "../../src/lib/ai-edition/document/cameraRotation";
 import { mainTakeIsCamera } from "../../src/lib/ai-edition/document/cameraTake";
 import { cameraZoomDefaultFocus } from "../../src/lib/ai-edition/document/cameraZooms";
 import { createId } from "../../src/lib/ai-edition/document/ids";
@@ -46,6 +50,10 @@ import {
 	setClipSourceRange,
 } from "../../src/lib/ai-edition/document/timeline";
 import { setDocumentWordText } from "../../src/lib/ai-edition/document/transcript";
+import { hookRegions, TEXT_HOOK_FAMILIES, withHook } from "../../src/lib/ai-edition/hooks/model";
+import { lookTitleStyle } from "../../src/lib/ai-edition/looks/graphicsStyle";
+import type { Look } from "../../src/lib/ai-edition/looks/model";
+import { readProjectLook } from "../../src/lib/ai-edition/looks/read";
 import {
 	type AxcutAnnotationRegion,
 	type AxcutDocument,
@@ -54,6 +62,7 @@ import {
 	blurDataSchema,
 	clipCropRegionSchema,
 	figureDataSchema,
+	quarterTurnsSchema,
 	shaderEffectParamSchema,
 	shaderEffectSchema,
 	shaderEffectValueSchema,
@@ -78,6 +87,7 @@ import { breatheCut, mergeCloseCuts } from "../../src/lib/ai-edition/timeline/cu
 import {
 	anchorRegionsWithDerivedMs,
 	coalesceRegionsForRuler,
+	hasCompleteClipAnchor,
 	replacePillSpan,
 	resolvePillIds,
 } from "../../src/lib/ai-edition/timeline/timelineMap";
@@ -114,6 +124,12 @@ export interface AgentToolExecution {
 	document?: AxcutDocument;
 	/** One-line human summary for the chat panel (mutating tools only). */
 	summary?: string;
+	/**
+	 * What the tool asks the runtime to do besides changing the document, which the pure executor
+	 * cannot: the one write today is a look to keep in the owner's own looks. `runDocumentTool`
+	 * performs it after the executor and answers a failure in the tool's place when it cannot.
+	 */
+	sideEffect?: { kind: "saveLook"; look: Look };
 }
 
 function formatSec(sec: number): string {
@@ -732,6 +748,19 @@ export const setAspectRatioArgs = z.object({
 		),
 });
 
+export const setCameraRotationArgs = z.object({
+	assetId: z.string().min(1).describe("An asset from getCurrentDocument's assets."),
+	picture: z
+		.enum(["camera", "main"])
+		.optional()
+		.describe(
+			"Which picture of the asset: 'camera', the separate camera file recorded beside a screen take (assets[].hasCameraTrack), or 'main', the take's own picture, which is the camera in a camera-only take (refused on a screen take, whose picture is never turned). Left out: 'main' for a take that is its own camera, 'camera' otherwise.",
+		),
+	rotation: quarterTurnsSchema.describe(
+		"The clockwise quarter turns that make that file's picture upright: 0, 90, 180 or 270. An absolute value, not a step: 0 undoes a turn.",
+	),
+});
+
 export const replaceTimelineArgs = z.object({
 	intervals: z.array(z.object({ startSec: secondsSchema, endSec: secondsSchema })).min(1),
 	reason: z.string().default(""),
@@ -1049,6 +1078,12 @@ export const addAnnotationArgs = z.object({
 	text: z.string().default(""),
 	x: z.number().min(0).max(100).default(50),
 	y: z.number().min(0).max(100).default(50),
+	hook: z
+		.enum(TEXT_HOOK_FAMILIES)
+		.optional()
+		.describe(
+			"For the Filmareto hooks (podcast, ads, pill) use addGraphic with hook instead. Make this text a hook on the Hooks track, in one of four title styles: shine (white with a glint), inverted (dark on a white box), stop-motion (the words build one by one on hard cuts), box (on the look's accent colour). The text is set in capitals, the look's big font is used, and the subtitles step aside while it plays. Usually the caption line it replaces: same startSec/endSec, x 50, y where the subtitle sits.",
+		),
 	...annotationLookArgs,
 	...annotationShapeArgs,
 });
@@ -1092,9 +1127,27 @@ export const setAudioArgs = z.object({
 	fadeOutMs: fadeMsSchema.optional(),
 });
 
+/** What a scene region shows (`SceneChoice`), and how it comes in and goes out. */
+const sceneLayoutFields = {
+	scene: z
+		.enum([
+			"camera",
+			"picture-in-picture",
+			"vertical-stack",
+			"dual-frame",
+			"cutout-stack",
+			"free-layout",
+			"screen",
+		])
+		.optional(),
+	animateIn: z.boolean().optional(),
+	animateOut: z.boolean().optional(),
+};
+
 export const addCameraFullscreenArgs = z.object({
 	startSec: secondsSchema,
 	endSec: secondsSchema,
+	...sceneLayoutFields,
 });
 
 const effectTargetSchema = z.enum(["image", "text", "both"]);
@@ -1140,7 +1193,22 @@ export const setCameraFullscreenArgs = z.object({
 	cameraFullscreenId: z.string().min(1),
 	startSec: secondsSchema.optional(),
 	endSec: secondsSchema.optional(),
+	...sceneLayoutFields,
 });
+
+/** The scene, animateIn and animateOut a call asked for, as a region stores them: "camera" and
+ *  an easing are the defaults, so they are left out. */
+function sceneLayoutOf(args: {
+	scene?: string;
+	animateIn?: boolean;
+	animateOut?: boolean;
+}): Record<string, unknown> {
+	return {
+		...(args.scene && args.scene !== "camera" ? { scene: args.scene } : {}),
+		...(args.animateIn === false ? { animateIn: false } : {}),
+		...(args.animateOut === false ? { animateOut: false } : {}),
+	};
+}
 
 export const getTranscriptWordsArgs = z.object({
 	assetId: z.string().min(1).optional(),
@@ -1222,6 +1290,7 @@ export const OPENSCREEN_TOOL_NAMES = [
 	"removeClip",
 	"setAspectRatio",
 	"setEditorSettings",
+	"setCameraRotation",
 	...CAPTION_TOOL_NAMES,
 ] as const;
 
@@ -1303,6 +1372,7 @@ export const MUTATING_TOOL_NAMES: ReadonlySet<string> = new Set([
 	"removeClip",
 	"setAspectRatio",
 	"setEditorSettings",
+	"setCameraRotation",
 	...MUTATING_CAPTION_TOOLS,
 ]);
 
@@ -1427,7 +1497,14 @@ export function documentSnapshotForModel(
 			| undefined) ?? [];
 	const cameraFullscreenRegions =
 		(legacy?.cameraFullscreenRegions as
-			| Array<{ id: string; startMs: number; endMs: number }>
+			| Array<{
+					id: string;
+					startMs: number;
+					endMs: number;
+					scene?: string;
+					animateIn?: boolean;
+					animateOut?: boolean;
+			  }>
 			| undefined) ?? [];
 	// The global Auto-Focus toggle OVERRIDES each region's own focusMode at
 	// render (sceneDescription.ts:703) and the inspector disables the per-region
@@ -1473,6 +1550,10 @@ export function documentSnapshotForModel(
 			durationSec: a.durationSec ?? null,
 			hasCameraTrack: a.cameraTrack != null,
 			cameraVisible: a.cameraTrack?.visible ?? false,
+			// Where a camera was filmed on its side (setCameraRotation): the clockwise quarter turns
+			// that make the camera file's picture, and the take's own, upright. Only when turned.
+			...(a.cameraTrack?.rotation ? { cameraRotation: a.cameraTrack.rotation } : {}),
+			...(a.video?.rotation ? { mainRotation: a.video.rotation } : {}),
 			// Three-valued on purpose (see `CursorTelemetryContext`): `null` is
 			// "not checked", and it must never render as `false`. The whole defect
 			// was a runtime that could not look being read as a project that has
@@ -1579,6 +1660,9 @@ export function documentSnapshotForModel(
 			id: c.id,
 			startSec: roundSec(c.startMs),
 			endSec: roundSec(c.endMs),
+			scene: c.scene ?? "camera",
+			...(c.animateIn === false ? { animateIn: false } : {}),
+			...(c.animateOut === false ? { animateOut: false } : {}),
 		})),
 		// Where each effect is posed, and how. The code is not here: getEffect reads it.
 		effects: coalesceForAgent(document.shaderEffectRanges ?? []).map((r) => ({
@@ -1882,6 +1966,11 @@ export interface AgentToolOptions {
 	/** `addAutoZooms`' plan, made by the async wrapper from the recorded clicks. Absent means
 	 *  no cursor reader is wired here, which the tool reports as "could not look". */
 	autoZooms?: AutoZoomPlan;
+	/** The owner's own looks, read by the async wrapper for the caption tools that name them
+	 *  (`TOOLS_READING_LOOKS`). Absent: none were given, so there are none. */
+	myLooks?: readonly Look[];
+	/** Why they could not be read, when the wrapper tried and failed: the caption tools say so. */
+	myLooksError?: string;
 }
 
 /** What the timeline wand would add, and what each recording's cursor read gave. */
@@ -2102,11 +2191,24 @@ export function executeAgentTool(
 	switch (name) {
 		case "getCaptions":
 		case "setCaptionSettings":
-		case "getCaptionTranslationUnits":
-		case "putCaptionTranslation":
-		case "removeCaptionTranslation":
 		case "setVocabulary":
-			return executeCaptionTool(document, name, args);
+		case "cutCaptionLine":
+		case "joinCaptionLines":
+		case "hideCaptionWords":
+		case "fixCaptionWords":
+		case "matchCaptionScript":
+		case "setCaptionScript":
+		case "saveCaptionLook":
+		case "setCaptionEmphasis":
+		case "removeCaptionEmphasis":
+		case "suggestCaptionEmphasis":
+		case "keepCaptionEmphasis":
+		case "setCaptionGraphic":
+		case "removeCaptionGraphic":
+		case "listCaptionGraphics":
+		case "setCaptionsUp":
+		case "applyLookToGraphics":
+			return executeCaptionTool(document, name, args, options);
 
 		case "setAspectRatio": {
 			// The format alone, kept for clients that know it: setEditorSettings does the work.
@@ -2128,6 +2230,73 @@ export function executeAgentTool(
 
 		case "setEditorSettings":
 			return executeSetEditorSettings(document, args, options?.cameraSegmentation?.() ?? null);
+
+		case "setCameraRotation": {
+			const parsed = setCameraRotationArgs.safeParse(args);
+			if (!parsed.success) return failure(parsed.error.message);
+			// Only the macOS decoder draws a turn; the editor offers no control elsewhere
+			// (`canRotateCamera`), so a turn stored here would sit in the project, unseen.
+			if (process.platform !== "darwin") {
+				return failure(
+					"Rotating a camera is available only on macOS: this system cannot draw a turned camera in the preview or the export, so nothing was changed.",
+				);
+			}
+			const { assetId, rotation } = parsed.data;
+			const asset = document.assets.find((candidate) => candidate.id === assetId);
+			if (!asset) return failure(`Unknown asset: ${assetId}`);
+			if (asset.kind !== "video") {
+				return failure(`${assetId} is not a video asset, so it has no picture to turn.`);
+			}
+			const picture = parsed.data.picture ?? (mainTakeIsCamera(asset) ? "main" : "camera");
+			if (picture === "camera" && !asset.cameraTrack) {
+				return failure(
+					`${assetId} has no camera file beside it (assets[].hasCameraTrack is false). A take that is itself the camera is turned with picture "main".`,
+				);
+			}
+			// A screen take's own picture is never turned: the screen zoom's manual focus, the pointer
+			// track and the blur annotations are authored in the old orientation. Said here, not left to
+			// `withCameraRotation`, which would hand the document back and read as "already turned".
+			if (picture === "main" && !mainTakeIsCamera(asset)) {
+				return failure(
+					`${assetId} is a screen take, and the picture of a screen take is not turned: its zoom focus, pointer track and blur annotations are authored in its current orientation. Its camera file is turned with picture "camera" (assets[].hasCameraTrack); picture "main" is only for a take that is itself the camera.`,
+				);
+			}
+			const previous = rotationOfPicture(asset, picture);
+			const next = withCameraRotation(document, assetId, picture, rotation);
+			const turned = next.assets.find((candidate) => candidate.id === assetId);
+			// The size the picture now has on screen: the stored one, turned with it.
+			const shown = picture === "camera" ? turned?.cameraTrack : turned?.video;
+			const size =
+				shown?.width && shown.height ? { width: shown.width, height: shown.height } : null;
+			// The same turn again writes nothing, so the editor takes no undo step for it.
+			if (next === document) {
+				return {
+					ok: true,
+					resultJson: JSON.stringify({
+						assetId,
+						picture,
+						rotation,
+						previous,
+						changed: false,
+						size,
+					}),
+				};
+			}
+			return {
+				ok: true,
+				document: next,
+				resultJson: JSON.stringify({
+					assetId,
+					picture,
+					rotation,
+					previous,
+					changed: true,
+					size,
+					note: "The turn changes what a hand-placed framing means, so the camera crop and its pan, the cut of a camera-only take and the focus of its camera zooms went back to the default; the face is looked for again.",
+				}),
+				summary: `turned the ${picture} picture of ${assetId} to ${rotation} degrees`,
+			};
+		}
 
 		case "getCurrentDocument": {
 			return {
@@ -3367,8 +3536,46 @@ export function executeAgentTool(
 			if (mismatch) return mismatch;
 			const startMs = toMs(Math.min(parsed.data.startSec, parsed.data.endSec));
 			const endMs = toMs(Math.max(parsed.data.startSec, parsed.data.endSec));
+			if (parsed.data.hook && type === "text") {
+				if (!parsed.data.text.trim()) return failure("A hook needs text.");
+				const frameAspect = resolveAspectRatioValue(
+					document,
+					getEditorSettings(document).aspectRatio,
+				);
+				const hookId = createId("hook");
+				const regions = hookRegions({
+					hookId,
+					text: parsed.data.text,
+					startMs,
+					endMs,
+					family: parsed.data.hook,
+					look: readProjectLook(document),
+					centre: { x: parsed.data.x, y: parsed.data.y },
+					zIndex: document.annotations.length + 1,
+					makeId: () => createId("ann"),
+					fit: (region) => fitTextInFrame(region, frameAspect, measureTextInShippedFonts),
+				});
+				const next = withHook(document, regions, () => createId("ann"));
+				const placed = next.annotations.slice(document.annotations.length);
+				if (!placed.some((region) => hasCompleteClipAnchor(region))) {
+					return coversNoClip("annotation", startMs / 1000, endMs / 1000, document);
+				}
+				return {
+					ok: true,
+					document: next,
+					resultJson: JSON.stringify({
+						hookId,
+						annotationIds: placed.map((region) => region.id),
+						family: parsed.data.hook,
+						text: placed[placed.length - 1]?.textContent ?? "",
+					}),
+					summary: `added ${parsed.data.hook} hook "${parsed.data.text.slice(0, 24)}" ${formatSec(startMs / 1000)} – ${formatSec(endMs / 1000)}`,
+				};
+			}
 			// The editor's new text: its defaults, then whatever look the caller asked for, on the
 			// output frame with the box fitted to the text around x/y (the text's centre).
+			const look = readProjectLook(document);
+			const titleLook = look ? lookTitleStyle(look) : null;
 			const text = placeTextOnFrame(
 				{
 					id: createId("ann"),
@@ -3379,6 +3586,8 @@ export function executeAgentTool(
 					textContent: parsed.data.text,
 					position: { x: 0, y: 0 },
 					size: { width: 0, height: 0 },
+					// A project with a look: its title dress under what the call named.
+					...(titleLook?.fontFallback ? { fontFallback: titleLook.fontFallback } : {}),
 					style: applyAnnotationLook(
 						{
 							color: "#ffffff",
@@ -3390,6 +3599,7 @@ export function executeAgentTool(
 							textDecoration: "none",
 							textAlign: "center",
 							textAnimation: "none",
+							...titleLook?.style,
 						},
 						parsed.data,
 					),
@@ -3411,6 +3621,7 @@ export function executeAgentTool(
 									footage: null,
 									frameAspect: 0,
 									measure: measureTextInShippedFonts,
+									look,
 								}),
 							},
 							{ x: parsed.data.x, y: parsed.data.y },
@@ -3479,6 +3690,7 @@ export function executeAgentTool(
 								footage: annotationFootageRect(document, original.id),
 								frameAspect,
 								measure: measureTextInShippedFonts,
+								look: readProjectLook(document),
 							}),
 						}
 					: original;
@@ -3562,13 +3774,17 @@ export function executeAgentTool(
 			const endMs = toMs(Math.max(parsed.data.startSec, parsed.data.endSec));
 			const legacy = (document.legacyEditor as Record<string, unknown>) ?? {};
 			const prev = (legacy.cameraFullscreenRegions as unknown[] | undefined) ?? [];
-			const region = { id: createId("camfull"), startMs, endMs };
+			const region = { id: createId("camfull"), startMs, endMs, ...sceneLayoutOf(parsed.data) };
 			const placed = anchorForAgent(region, document, "camfull");
 			const landing = landingOf(placed, document);
 			if (!landing.anchored) {
 				return coversNoClip("full-camera region", startMs / 1000, endMs / 1000, document);
 			}
-			const blind = noCameraUnderSpan(document, landing.startSec, landing.endSec);
+			// The screen alone needs no camera under it.
+			const blind =
+				parsed.data.scene === "screen"
+					? null
+					: noCameraUnderSpan(document, landing.startSec, landing.endSec);
 			if (blind) return blind;
 			const next: AxcutDocument = {
 				...document,
@@ -3816,11 +4032,30 @@ export function executeAgentTool(
 			if (!landing.anchored) {
 				return coversNoClip("full-camera region", startMs / 1000, endMs / 1000, document);
 			}
-			const blindMove = noCameraUnderSpan(document, landing.startSec, landing.endSec);
+			const { scene, animateIn, animateOut } = parsed.data;
+			const sceneNow =
+				scene ??
+				(rebuiltCamera.find((r) => landing.ids.includes(r.id)) as { scene?: string } | undefined)
+					?.scene;
+			const blindMove =
+				sceneNow === "screen"
+					? null
+					: noCameraUnderSpan(document, landing.startSec, landing.endSec);
 			if (blindMove) return blindMove;
+			const relaid = rebuiltCamera.map((r) => {
+				if (!landing.ids.includes(r.id)) return r;
+				const own = r as typeof r & { scene?: string; animateIn?: boolean; animateOut?: boolean };
+				const merged = {
+					scene: scene ?? own.scene,
+					animateIn: animateIn ?? own.animateIn,
+					animateOut: animateOut ?? own.animateOut,
+				};
+				const { scene: _s, animateIn: _i, animateOut: _o, ...rest } = own;
+				return { ...rest, ...sceneLayoutOf(merged) };
+			});
 			const next: AxcutDocument = {
 				...document,
-				legacyEditor: { ...legacy, cameraFullscreenRegions: rebuiltCamera },
+				legacyEditor: { ...legacy, cameraFullscreenRegions: relaid },
 			};
 			return {
 				ok: true,

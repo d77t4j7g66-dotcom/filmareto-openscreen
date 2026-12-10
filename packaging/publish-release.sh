@@ -19,5 +19,5 @@ git -C "$WORK/public" add -A
 git -C "$WORK/public" -c user.name=Filmareto -c user.email=d77t4j7g66-dotcom@users.noreply.github.com \
   commit -q -m "Filmareto OpenScreen $VER"
 git -C "$WORK/public" push -q origin main
-gh release create "v$VER" "$ZIP" "$PKG" --repo "$REPO" --target main --title "Filmareto OpenScreen $VER" --notes "Update through Check for Updates, or install the .pkg."
+gh release create "v$VER" "$ZIP" "$PKG" --repo "$REPO" --target main --title "Filmareto OpenScreen $VER" --notes "Update through Check for Updates, or install the .pkg. A project that uses a caption look loses the look, its line cuts and hidden words, and its emphasis and graphics if an older version opens and saves it."
 echo "Published v$VER"

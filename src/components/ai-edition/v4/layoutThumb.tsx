@@ -1,5 +1,5 @@
 import type { SceneChoice } from "@/components/video-editor/types";
-import type { EditorSettingsSnapshot } from "@/lib/ai-edition/store/editorSettings";
+import { type EditorSettingsSnapshot, webcamMaskFor } from "@/lib/ai-edition/store/editorSettings";
 import {
 	computeCompositeLayout,
 	paddedContentSize,
@@ -36,6 +36,8 @@ export function layoutBoxes(
 		settings.padding,
 		settings.aspectRatio === "auto",
 	);
+	// The mask the scene draws: a portrait camera nobody gave a mask keeps its own shape.
+	const mask = webcamMaskFor(settings, frame.camera, preset);
 	const layout = computeCompositeLayout({
 		canvasSize: canvas,
 		maxContentSize,
@@ -45,8 +47,8 @@ export function layoutBoxes(
 		webcamSizePreset: settings.webcamSizePreset,
 		webcamAnchor: settings.webcamAnchor,
 		webcamAspect: webcamShapeAspect(settings.webcamAspect),
-		webcamMaskShape: settings.webcamMaskShape,
-		webcamRoundness: settings.webcamRoundness,
+		webcamMaskShape: mask.shape,
+		webcamRoundness: mask.roundness,
 		webcamOverlap: settings.webcamOverlap,
 		webcamStackSize: settings.webcamStackSize,
 		webcamMargin: settings.webcamMargin,

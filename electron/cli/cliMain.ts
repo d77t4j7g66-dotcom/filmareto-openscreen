@@ -9,6 +9,7 @@ import { app, BrowserWindow, ipcMain, Menu, session, systemPreferences } from "e
 import type { CliProgressEvent, CliSourcesResult } from "../../src/lib/cliContracts";
 import { renameWithRetry } from "../atomic-rename";
 import { isDiagnosticModeEnabled } from "../diagnostics/main-log-buffer";
+import { graphicsService } from "../graphics";
 import { getInstallChannel } from "../install-channel";
 import { getSelectedDesktopSource, registerIpcHandlers } from "../ipc/handlers";
 import { openVideoInHiddenWindow } from "../mcp/hidden-video";
@@ -407,6 +408,7 @@ export function runCli(command: CliCommand): void {
 					userDataDir,
 					runners,
 					openVideo: openVideoInHiddenWindow,
+					graphics: graphicsService,
 					// The Whisper helper is a process of its own: it must not outlive this one.
 					onClose: () => void shutdownStt().finally(() => app.exit(0)),
 				});

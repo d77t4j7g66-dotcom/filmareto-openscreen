@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { TurnedVideo } from "@/components/ai-edition/TurnedVideo";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { useScopedT } from "@/contexts/I18nContext";
 import {
@@ -7,6 +8,7 @@ import {
 	moveCrop,
 	resizeCrop,
 } from "@/lib/ai-edition/annotations/pipCrop";
+import { type QuarterTurns, turnedSize } from "@/lib/ai-edition/document/cameraRotation";
 
 interface PipCropDialogProps {
 	open: boolean;
@@ -17,11 +19,34 @@ interface PipCropDialogProps {
 	seekSec: number;
 	/** The area now replayed, in fractions of the frame. */
 	value: CropRect;
-	/** The chosen area, and the frame's own width over height (to turn it into a pixel shape). */
+	/**
+	 * The clockwise quarter turns from the file to its upright picture (a camera on its side; a take
+	 * that is its own camera). The still is shown turned, and the area is picked on the upright
+	 * picture, which is the space it is stored in.
+	 */
+	rotation?: QuarterTurns;
+	/**
+	 * The chosen area, and the upright picture's width over height (to turn it into a pixel shape):
+	 * the file's own, swapped for a quarter turn.
+	 */
 	onApply: (rect: CropRect, sourceAspect: number) => void;
 }
 
 const HANDLE = 14;
+
+/** The share of the window's height the picked picture may take. */
+const PICKER_MAX_HEIGHT_VH = 70;
+
+/**
+ * The box's width for a picture of this aspect: for a portrait one (narrower than tall), the
+ * dialog's or the one that gives `PICKER_MAX_HEIGHT_VH`, whichever is narrower, since at the
+ * dialog's width it is taller than the window. A landscape or square picture (the screen-region
+ * picker, a 16:9 camera) sets none and keeps the dialog's own width, as it always had.
+ */
+export function pickerWidth(aspect: number): string | undefined {
+	if (!(Number.isFinite(aspect) && aspect > 0 && aspect < 1)) return undefined;
+	return `min(100%, calc(${PICKER_MAX_HEIGHT_VH}vh * ${aspect}))`;
+}
 const CORNERS: Array<{ corner: CropCorner; left: string; top: string; cursor: string }> = [
 	{ corner: "nw", left: "0%", top: "0%", cursor: "nwse-resize" },
 	{ corner: "ne", left: "100%", top: "0%", cursor: "nesw-resize" },
@@ -39,6 +64,7 @@ export function PipCropDialog({
 	videoSrc,
 	seekSec,
 	value,
+	rotation = 0,
 	onApply,
 }: PipCropDialogProps) {
 	const ts = useScopedT("settings");
@@ -56,7 +82,11 @@ export function PipCropDialog({
 		if (open) setRect(value);
 	}, [open, value]);
 
-	const sourceAspect = natural ? natural.width / natural.height : 16 / 9;
+	// The video reports the FILE's size, which a CSS turn does not change: the picture the area is
+	// picked on, and every fraction of it, is the turned one.
+	const upright = natural ? turnedSize(natural, rotation) : null;
+	const sourceAspect = upright ? upright.width / upright.height : 16 / 9;
+	const pickerBoxWidth = pickerWidth(sourceAspect);
 
 	const begin = (kind: "move" | CropCorner) => (event: React.PointerEvent) => {
 		event.preventDefault();
@@ -92,18 +122,27 @@ export function PipCropDialog({
 				{videoSrc ? (
 					<div
 						ref={boxRef}
+						data-upright-aspect={sourceAspect}
 						style={{
 							position: "relative",
 							userSelect: "none",
 							touchAction: "none",
 							overflow: "hidden",
+							// A turned video is laid over the box, which has to be of the upright shape.
+							...(rotation === 0 ? {} : { aspectRatio: `${sourceAspect}` }),
+							// A portrait picture's height is capped to the window: a 9:16 picture at the
+							// dialog's width is taller than the screen, and its lower handles with it. It is
+							// centred at that width. Anything else sets neither: the box is a grid item of
+							// the dialog, and auto margins with no width would shrink it to its content.
+							...(pickerBoxWidth ? { width: pickerBoxWidth, margin: "0 auto" } : {}),
 						}}
 						onPointerMove={onMove}
 						onPointerUp={end}
 						onPointerCancel={end}
 					>
 						{/* A still: the video is only ever seeked, never played. */}
-						<video
+						<TurnedVideo
+							rotation={rotation}
 							src={videoSrc}
 							muted
 							preload="auto"
@@ -115,7 +154,7 @@ export function PipCropDialog({
 							}}
 						>
 							<track kind="captions" />
-						</video>
+						</TurnedVideo>
 						<div
 							onPointerDown={begin("move")}
 							style={{

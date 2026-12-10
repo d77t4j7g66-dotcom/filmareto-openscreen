@@ -661,6 +661,13 @@
 	font-weight: 500;
 	opacity: 0.6;
 }
+.layoutEmpty {
+	margin: 0;
+	padding: 0 var(--sp-4) 8px;
+	font-size: 11px;
+	line-height: 1.4;
+	opacity: 0.6;
+}
 .takeRow {
 	display: flex;
 	align-items: center;
@@ -1155,7 +1162,11 @@
 	position: relative;
 	width: 100%;
 	max-width: 720px;
-	aspect-ratio: 16 / 9;
+	/* The camera's own shape (--cam-aspect, set on the frame once the camera says what it
+	   delivers); 16:9 until then and for the placeholders. The cap is 16:9 at the full width,
+	   so a portrait camera never makes the frame taller than that. */
+	aspect-ratio: var(--cam-aspect, 16 / 9);
+	max-height: 405px;
 	margin: 0;
 	background: linear-gradient(135deg, #1a1c22, #0e0f14);
 	border-radius: 16px;
@@ -1166,10 +1177,34 @@
 	place-items: center;
 }
 .recCameraVideo {
+	/* Laid over the frame, not placed in its grid: a percentage height does not resolve there
+	   (the frame's height is only an aspect ratio under a cap), so the video took its own
+	   picture's height, spilled out of the frame, and a portrait camera lost its head and legs
+	   however its fit was set. */
+	position: absolute;
+	inset: 0;
 	width: 100%;
 	height: 100%;
 	object-fit: cover;
-	transform: scaleX(-1);
+	/* A camera turned upright (--cam-turn) is turned first, then mirrored like every self-view. */
+	transform: scaleX(-1) rotate(var(--cam-turn, 0deg));
+}
+/* A quarter turn swaps the sides: the video is laid out as the camera delivers it (the frame's
+   sides swapped), centred, and turned to fill the frame. */
+.recPreviewFrameQuarter {
+	container-type: size;
+}
+.recCameraVideoQuarter {
+	inset: auto;
+	top: 50%;
+	left: 50%;
+	width: 100cqh;
+	height: 100cqw;
+	transform: translate(-50%, -50%) scaleX(-1) rotate(var(--cam-turn, 0deg));
+}
+/* A portrait camera is shown whole, with bars at the sides, not cut to a 16:9 slice. */
+.recCameraVideoPortrait {
+	object-fit: contain;
 }
 .recPreviewPlaceholder {
 	display: flex;
@@ -2754,6 +2789,34 @@
 	color: inherit;
 	font-size: 12px;
 	cursor: pointer;
+}
+/* The turn control: two icon buttons round the angle they give. */
+.recRotate {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+}
+.recRotate button {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 32px;
+	height: 32px;
+	padding: 0;
+	border: none;
+	border-radius: 8px;
+	background: rgba(127, 127, 127, 0.12);
+	color: inherit;
+	cursor: pointer;
+}
+.recRotate button:hover {
+	background: rgba(127, 127, 127, 0.2);
+}
+.recRotate span {
+	min-width: 40px;
+	text-align: center;
+	font-size: 12px;
+	font-variant-numeric: tabular-nums;
 }
 .recQuality button[aria-pressed="true"] {
 	background: var(--accent-soft);

@@ -29,11 +29,22 @@ import {
 	CAPTION_PLATE_OPACITY_MIN,
 } from "../../../src/lib/ai-edition/captions";
 import {
+	GRAPHIC_NAME_MAX,
+	GRAPHIC_ROWS_MAX,
+	GRAPHIC_TEXT_MAX,
+} from "../../../src/lib/ai-edition/captions/graphics/model";
+import {
+	CAPTION_MAX_CHARS_PER_LINE_MAX,
+	CAPTION_MAX_CHARS_PER_LINE_MIN,
+} from "../../../src/lib/ai-edition/captions/settings";
+import {
 	CAPTION_WORDS_PER_LINE_MAX,
 	CAPTION_WORDS_PER_LINE_MIN,
 } from "../../../src/lib/ai-edition/captions/wordsPerLine";
 import { AUDIO_FADE_MAX_MS } from "../../../src/lib/ai-edition/document/audioTracks";
 import { VOCABULARY_MAX_CHARS } from "../../../src/lib/ai-edition/document/transcript";
+import { LOOK_NAME_MAX, sameLookName } from "../../../src/lib/ai-edition/looks/mine";
+import type { Look } from "../../../src/lib/ai-edition/looks/model";
 import type { AxcutDocument } from "../../../src/lib/ai-edition/schema";
 import type { ShaderEffectChecker } from "../../../src/lib/ai-edition/shaderEffects";
 import { collectAutoZoomSuggestionsForDocument } from "../../../src/lib/ai-edition/timeline/apply-auto-zooms";
@@ -82,6 +93,7 @@ import {
 	setAspectRatioArgs,
 	setAudioArgs,
 	setCameraFullscreenArgs,
+	setCameraRotationArgs,
 	setClipRangeArgs,
 	setEffectArgs,
 	setEffectDefinitionArgs,
@@ -93,14 +105,32 @@ import {
 	shaderEffectToCheck,
 } from "../agent-tools";
 import {
+	applyLookToGraphicsArgs,
+	CAPTION_FIX_TEXT_MAX,
+	CAPTION_ID_MAX,
+	CAPTION_SCRIPT_MAX,
+	CAPTION_WORD_IDS_MAX,
+	cutCaptionLineArgs,
+	fixCaptionWordsArgs,
 	getCaptionsArgs,
-	getCaptionTranslationUnitsArgs,
-	putCaptionTranslationArgs,
-	removeCaptionTranslationArgs,
-	setCaptionSettingsArgs,
+	hideCaptionWordsArgs,
+	joinCaptionLinesArgs,
+	keepCaptionEmphasisArgs,
+	listCaptionGraphicsArgs,
+	matchCaptionScriptArgs,
+	removeCaptionEmphasisArgs,
+	removeCaptionGraphicArgs,
+	saveCaptionLookArgs,
+	setCaptionEmphasisArgs,
+	setCaptionGraphicArgs,
+	setCaptionScriptArgs,
+	setCaptionSettingsToolArgs,
+	setCaptionsUpArgs,
 	setVocabularyArgs,
+	suggestCaptionEmphasisArgs,
 } from "../caption-tools";
 import { setEditorSettingsArgs } from "../editor-settings-tool";
+import { type LooksRuntime, looksFailureMessage } from "../look-tools";
 import {
 	createOpenScreenChatModel,
 	messageContentToText,
@@ -141,7 +171,7 @@ const consentPromptBlock = (setting: string) =>
 		"",
 		"PROJECT EDITS ARE CURRENTLY DISABLED by the user, who asked to be consulted before the timeline changes.",
 		"- Read freely: getCurrentDocument and getTranscript work as usual.",
-		"- Do NOT call any tool that writes (removeWords, addTrim, setTrim, setClipRange, moveClip, replaceTimeline, add*/set* effects and settings, putCaptionTranslation, remove*). Every one of them will be refused, so calling them wastes the turn and tells the user nothing.",
+		"- Do NOT call any tool that writes (removeWords, addTrim, setTrim, setClipRange, moveClip, replaceTimeline, add*/set* effects and settings, the caption line tools cutCaptionLine, joinCaptionLines, hideCaptionWords, fixCaptionWords, matchCaptionScript and setCaptionScript, the emphasis tools setCaptionEmphasis, removeCaptionEmphasis, suggestCaptionEmphasis and keepCaptionEmphasis, the graphic tools setCaptionGraphic, removeCaptionGraphic, setCaptionsUp and applyLookToGraphics, saveCaptionLook, remove*). Every one of them will be refused, so calling them wastes the turn and tells the user nothing.",
 		"- Instead: say precisely what you would change — which tool, which times, which ids — and ask the user to confirm. Be specific enough that they can say yes to it.",
 		`- Never state or imply that an edit was applied. If the user confirms and you are still refused, tell them to turn on ${setting} first.`,
 	].join("\n");
@@ -173,7 +203,7 @@ const BASE_SYSTEM_PROMPT = [
 	"- A zoom animates in just before its span and out just after it (zoomInFromSec, zoomOutUntilSec in getCurrentDocument). Leave those windows untrimmed, or the export jumps at the cut.",
 	"- addAudio lays an imported voiceover or music file over a span. It plays an asset the project already has (kind 'audio'); importing or recording one is the editor's job, not a tool you have — so when the project has none, say so rather than naming an id that does not exist.",
 	"- moveClip changes the order of placed clips, one call per clip that moves, preserving ids, source ranges, trims and anchored effects. replaceTimeline rebuilds the timeline from kept intervals and sorts them, so it cannot reorder anything.",
-	"- Captions are the transcript drawn on the video, never typed in: setCaptionSettings turns them on, styles and places them, getCaptions reads them back. To caption in another language, read the phrases with getCaptionTranslationUnits, translate them yourself, store them with putCaptionTranslation, then show that language with setCaptionSettings. A translation never rewrites the transcript. For text the speaker did not say, use addAnnotation.",
+	"- Captions are the transcript drawn on the video, never typed in: setCaptionSettings turns them on, chooses a look for them (look: an id from getCaptions choices.looks) and places them, and its other fields then Customize that look; getCaptions reads them back: its `lines` show what plays, and `doubt` marks low-confidence or script-mismatch words. To fix a misheard word in the captions use fixCaptionWords: it corrects the transcript text, matches exactly, and never cuts video. To end a caption line after a word use cutCaptionLine. To keep a run of words together on a line of its own use joinCaptionLines (with alone false it only joins the gaps inside the run, to merge two lines). To leave words out of the captions while the speech stays in the film use hideCaptionWords (removeWords cuts the speech). To give the captions a script to spell by use setCaptionScript: it stores the script and the names to spell right. To spell the transcript from that script use matchCaptionScript: it corrects spelling only and reports how many words it corrected. To give caption words an emphasis graphic (a big word, a box, a counter) use setCaptionEmphasis with ids from getCaptions lines and a kind from getCaptions emphasis.kinds (or auto); removeCaptionEmphasis removes one by its id from lines[].emphasis[].id. To let the plugin's rules pick the words use suggestCaptionEmphasis (suggestions are listed, not drawn), then keepCaptionEmphasis to draw them; setCaptionSettings emphasisKinds and emphasisColor set what the look allows. To put a graphic on spoken words (a Pill for a price or a tool name, a Steps list row, a Title, a Lower third, a Follow card) use setCaptionGraphic with ids from getCaptions lines: the look dresses it and the text defaults to the words themselves; removeCaptionGraphic removes one by its id, and listCaptionGraphics lists them with their times. To move the captions of a stretch of speech to the top of the frame use setCaptionsUp, and applyLookToGraphics dresses the titles, PiPs and arrows already on the timeline with the look. Graphics come from the look. A graphic's text defaults to the spoken words; override it with the fields (text, name, role, tag) only when the on-screen words must differ from what is said, and the subtitle's own words are never typed in. To keep this project's look for later projects, use saveCaptionLook with a name. For text the speaker did not say, use addAnnotation.",
 	"- A visual effect the settings do not offer (a ripple on clicks, a glitch on a cut, a color grade) is written as a shader with addEffect; setEffect re-tunes or moves it, setEffectDefinition changes its code, getEffect reads its code.",
 	"- Deleting is a first-class action, not a workaround: removeTrim, removeModifier, removeClip. Never fake a deletion by re-adding an element or zeroing it out (span 0, speed 1×) — that leaves it in the document and misreports what you did.",
 	"If nothing in the list does what was asked, say so; do not approximate it with a bigger tool.",
@@ -263,9 +293,11 @@ export const TOOL_DESCRIPTIONS: Record<string, string> = {
 	setAspectRatio:
 		"Set the shape of the exported video: 16:9 for X, YouTube or a slide, 9:16 for a vertical story or short, 1:1 or 4:5 for a square feed, auto to follow the recording, or one of the clips' own shapes (getCurrentDocument's settingsContext.originalAspectRatios). Annotations on the frame keep their place and shape. The same as setEditorSettings with aspectRatio alone.",
 	setEditorSettings:
-		'Change the project\'s look: pass only the settings to change, named as getCurrentDocument returns them under `settings`. Background: wallpaper (a bundled path from settingsContext.bundledWallpapers, a CSS colour or gradient, or a base64 PNG/JPEG data URL; never a file path or web URL; an embedded image reads back as a marker, leave the key out to keep it), wallpaperMotion (moves a gradient or image only), backgroundBlur 0–1. Frame: aspectRatio ("auto", a preset, or an originalAspectRatios token; a fixed format picked for the first time fills the frame with a window that follows the cursor, which formatFollowCursor turns off when settingsContext.formatFill is "available"), padding 0–100 %, borderRadius 0–64 px, shadowIntensity 0–1, frame (none, window, laptop, phone, monitor) and frameTheme (light, dark), motionBlurAmount 0–1, depthOfField (blurs 3D-tilted zooms only). Camera: webcamLayoutPreset, webcamMirrored, webcamReactiveZoom (shrinks on zoom), webcamMaskShape (square or rectangle, the camera\'s own proportions; an untouched roundness follows it), webcamRoundness 0–1, webcamSizePreset 15–60, webcamAnchor (a corner or an edge middle), webcamCropRegion (the framing: a square share of the picture, width = height ≥ 1/3) and webcamCropPan (where that window sits, 0–1 per axis, 0.5 centred), webcamBackgroundMode (none, transparent, blur, custom: needs settingsContext.cameraSegmentation ready), webcamBlurIntensity 0–1, webcamWallpaper (as wallpaper). Cursor, under `cursor`: show, autoHide, theme (settingsContext.cursorThemes), asArrow (the recorded cursor kinds drawn as the arrow instead), size 1.5–6, smoothing 0–1, motionBlur 0–1, clickBounce 0–2, clickImpact, clickSound (only heard when the take recorded clicks) and clickSoundGainDb −24–0, model3d. Also autoFocusAll (every zoom follows the cursor) and audioGainDb −12–12 dB, the master volume. A value out of range or a key not listed is refused with the reason, and nothing changes. The result lists what was applied, including what the editor changes with it, and `inactive` for any of those the current state leaves without effect.',
+		'Change the project\'s look: pass only the settings to change, named as getCurrentDocument returns them under `settings`. Background: wallpaper (a bundled path from settingsContext.bundledWallpapers, a CSS colour or gradient, or a base64 PNG/JPEG data URL; never a file path or web URL; an embedded image reads back as a marker, leave the key out to keep it), wallpaperMotion (moves a gradient or image only), backgroundBlur 0–1. Frame: aspectRatio ("auto", a preset, or an originalAspectRatios token; a fixed format picked for the first time fills the frame with a window that follows the cursor, which formatFollowCursor turns off when settingsContext.formatFill is "available"), padding 0–100 %, borderRadius 0–64 px, shadowIntensity 0–1, frame (none, window, laptop, phone, monitor) and frameTheme (light, dark), motionBlurAmount 0–1, depthOfField (blurs 3D-tilted zooms only). Camera: webcamLayoutPreset, webcamMirrored, webcamReactiveZoom (shrinks on zoom), webcamMaskShape (square or rectangle, the camera\'s own proportions; an untouched roundness follows it), webcamRoundness 0–1, webcamBorder 0–30 (a stroke around the camera, tenths of a percent of the short side of the frame; 0 none) and webcamBorderColor (#rrggbb), webcamSizePreset 15–60, webcamAnchor (a corner or an edge middle), webcamCropRegion (the framing: a square share of the picture, width = height ≥ 1/3) and webcamCropPan (where that window sits, 0–1 per axis, 0.5 centred), webcamBackgroundMode (none, transparent, blur, custom: needs settingsContext.cameraSegmentation ready), webcamBlurIntensity 0–1, webcamWallpaper (as wallpaper). Cursor, under `cursor`: show, autoHide, theme (settingsContext.cursorThemes), asArrow (the recorded cursor kinds drawn as the arrow instead), size 1.5–6, smoothing 0–1, motionBlur 0–1, clickBounce 0–2, clickImpact, clickSound (only heard when the take recorded clicks) and clickSoundGainDb −24–0, model3d. Also autoFocusAll (every zoom follows the cursor) and audioGainDb −12–12 dB, the master volume. A value out of range or a key not listed is refused with the reason, and nothing changes. The result lists what was applied, including what the editor changes with it, and `inactive` for any of those the current state leaves without effect.',
+	setCameraRotation:
+		"Turn a camera's picture upright when it was filmed on its side (a camera mounted rotated): rotation is the clockwise quarter turns, 0, 90, 180 or 270, absolute (0 undoes a turn). picture 'camera' turns the separate camera file of a screen take (assets[].hasCameraTrack); 'main' turns the take's own picture and is only for a take that is itself the camera (a camera-only take): the picture of a screen take is never turned, and 'main' on one is refused, because its zoom focus, pointer track and blur annotations are authored in its current orientation; left out, a camera-only take turns its own picture and any other asset its camera file. It is a fact about that one file, kept per asset, so two takes from two cameras hold two values; the file on disk is not changed. The stored picture size turns with it, so a 90 or 270 turn makes a landscape camera portrait everywhere (the layout, the PiP shape, the output format Original). Turning again goes back to the defaults for what was framed by hand in the old orientation, since it no longer means the same thing: the camera crop and its pan, the cut of a camera-only take (Frame position) and the focus of its camera zooms; the face is looked for again. The result gives the previous turn and the size the picture now has; asking for the turn it already has writes nothing. Drawn on macOS only for now (preview, export and the face-follow); on Windows and Linux the turn is stored in the project but the picture is still drawn as filmed, and the editor says rotation is not supported there yet.",
 	addCameraFullscreen:
-		"Add a camera-fullscreen region over a span of the edited timeline (virtual seconds): the webcam fills the frame for that span. This only does something when the footage under that span comes from an asset with a linked webcam — check assets[].hasCameraTrack (or hasAnyCamera) in getCurrentDocument first. On footage with no camera the call is refused rather than storing a region that would render nothing; say so instead of retrying.",
+		"Add a scene region over a span of the edited timeline (virtual seconds): the layout of camera and screen for that span, on the Scenes track. scene picks it: camera (default, the webcam fills the frame), screen (the recording alone), picture-in-picture, vertical-stack (9:16: screen over camera), dual-frame (16:9: side by side), cutout-stack (9:16: the person cut out over the bottom of the screen), free-layout. animateIn / animateOut false make that change an instant cut instead of a smooth move. Every scene but screen needs a camera under the span: check assets[].hasCameraTrack (or hasAnyCamera) in getCurrentDocument first; on footage with no camera it is refused rather than storing a region that would render nothing; say so instead of retrying.",
 	addEffect:
 		"Write a visual effect as a shader and pose it over a span of the edited timeline (virtual seconds), or pose one of this project's effects again (effectId). Use it for a look the settings do not offer. `effect.code` is WGSL that defines `fn effect(uv: vec2<f32>) -> vec4<f32>`, called for every pixel; uv is 0..1 with (0,0) top-left. Available inside it: `frame(uv)` samples the composed picture; `params.<name>` reads each declared parameter; `ctx.time` is programme seconds; `ctx.region.x` goes 0 to 1 across the region (y its length in s, z seconds since it began); `ctx.resolution` and `ctx.aspect`; `ctx.cursor` (xy in uv, z = 1 when on screen); `ctx.clicks[0..3]`, the last four clicks, newest first (xy in uv where it happened, z seconds since, w = 1 when the slot holds one); `ctx.footage` and `ctx.camera`, the recording's and the webcam's rects (x, y, w, h in uv; camera zero-sized when absent) — all already placed through zoom and layout; `fx_to_footage(uv)` and `fx_from_footage(p)` map between output uv and the recording's own surface (0..1 across the recording) through the warp the compositor draws it with, zoom, layout and 3D camera included, and `ctx.footage_aspect` is its width over height: the effect works in whichever of the two spaces fits it; `fx_px(n)`, n pixels of a 1080p frame as a fraction of the height; `fx_hash(vec2<u32>)`, a random number in [0,1) identical on every GPU. Rules: the effect is a pure function of those inputs (no state between frames), so the preview and the export show the same pixels; reason in uv or fx_px, never raw pixels; every loop is a `for` with literal bounds (`for (var i = 0; i < 16; i++)`), at most 4096 iterations per pixel — the one hard rule. `params` declares up to 8 (recommended) parameters, each `{type: number|toggle|color|point, name, label, default}` (number also `min`, `max`); declare one only when moving it visibly changes the effect over its whole range. `target`: `image` (default: the picture under the annotations and captions), `text` (the annotations and captions alone, premultiplied alpha), `both` (everything); use text or both only when asked. One effect runs at a time: to combine two looks, write them in one shader. The result gives the cost tier, in frame() reads per pixel, with what a 1080p frame pays on a fast discrete GPU (RTX 4070 Ti) and on an integrated one (Apple M1): light ≤ 8, up to 0.06 ms and 1.3 ms; medium ≤ 32, 0.14 ms and 4.3 ms; heavy ≤ 128, 0.54 ms and 16 ms; very heavy beyond, 2 ms and 49 ms at 512 reads. It also gives a recommendation when the tier runs long: light anywhere, medium up to a minute, heavy up to 10 s, very heavy a few seconds. It is a recommendation, never a refusal. Code that does not compile is refused with the compiler's error at the line of your code: fix it and call again. Check the result with getFrames.",
 	setEffect:
@@ -275,7 +307,7 @@ export const TOOL_DESCRIPTIONS: Record<string, string> = {
 	getEffect:
 		"Read one effect of the project in full: its WGSL code, parameters, description, cost and the regions that use it. getCurrentDocument lists effects without their code.",
 	setCameraFullscreen:
-		"Move or resize an existing camera-fullscreen region by id (virtual-timeline seconds). Only the fields you pass are changed. Refused if the new span lands on footage with no linked webcam.",
+		"Move, resize or re-lay an existing scene region by id (virtual-timeline seconds): its span, its scene (layout) and whether it comes in / goes out smoothly (animateIn, animateOut). Only the fields you pass are changed. Refused if it lands on footage with no linked webcam, unless its scene is screen.",
 	addAudio: `Lay an ALREADY-IMPORTED audio file over the recording across a span of the edited timeline (virtual seconds): a voiceover, or a music bed. assetId must name an asset whose kind is 'audio' — getCurrentDocument lists them. If there is none, a file has to be imported first (importMedia, where it is offered): never guess an id. Omit endSec to play the whole file from offsetSec. kind picks the lane ('voiceover' or 'music'). offsetSec is where in the FILE playback starts, gainDb its level (0 unchanged, negative ducks it), fadeInMs / fadeOutMs its fades (0 to ${AUDIO_FADE_MAX_MS} ms, default none; a track too short for both shares its span between them). A voiceover-lane track is also what gets transcribed, so the lane is not only cosmetic.`,
 	setAudio: `Move, resize, re-level, re-lane, mute, loop, fade or re-point an existing audio track by id (virtual-timeline seconds). Only the fields you pass are changed. Use it to duck a bed under narration (gainDb), to fade it in or out (fadeInMs / fadeOutMs, 0 to ${AUDIO_FADE_MAX_MS} ms), to shift what part of the file plays (offsetSec), or to move it between the voiceover and music lanes (kind). The whole track is edited, not one fragment of it, so a track split across a cut stays one thing.`,
 	removeTrim:
@@ -285,15 +317,28 @@ export const TOOL_DESCRIPTIONS: Record<string, string> = {
 	removeClip:
 		"Delete a placed clip by id; remaining clips close the gap and effects anchored to it are dropped. Use only when the user asks to remove a clip — to shorten one, use setClipRange.",
 	getCaptions:
-		"Read the captions: whether they show (enabled), how they look (font, weight, size, colour, plate and its opacity), where they sit (anchorV/insetY, anchorH/insetX), how many words show at once, the lane they read (resolvedLane: the recording's speech, or the voiceover tracks'), and the language they show (null: the transcript's own words). captionedAssets lists the transcripts they are drawn from, and `warning` says when they are on with nothing to show. translations lists each language layer with its coverage per asset (translated of total phrase units). choices lists what setCaptionSettings accepts for style, fontFamily and plate.",
-	setCaptionSettings: `Turn the captions on or off, and set how they look and where they sit, as the editor's Captions pane does. Only the fields you pass change. \`style\` applies a named look first (font, weight, size, colour and plate together); \`plate\` then picks what is behind the text (none, dark, light) and recolours text that would vanish on it; any other field you pass wins over both. fontSize is px at a 1080-high frame (${CAPTION_FONT_SIZE_MIN}–${CAPTION_FONT_SIZE_MAX}), color a #rrggbb hex, plateOpacity ${CAPTION_PLATE_OPACITY_MIN}–${CAPTION_PLATE_OPACITY_MAX}. anchorV pins the caption block to the bottom or top edge, and insetY is its distance from that edge in % of the frame height (0–${CAPTION_INSET_Y_MAX}); anchorH pins it left, centre or right, and insetX (0–${CAPTION_INSET_X_MAX} % of the frame width) is ignored when it is centred. minWordsPerLine and maxWordsPerLine (${CAPTION_WORDS_PER_LINE_MIN}–${CAPTION_WORDS_PER_LINE_MAX}) bound how many words show at once. lane picks whose speech is captioned: the recording's, or the voiceover tracks' (it falls back to the recording when there is none, and resolvedLane says so). language shows a translation layer written with putCaptionTranslation; null shows the transcript's own words. Captions are drawn from the transcript, so they need one; enabled captions are burnt into the export.`,
-	getCaptionTranslationUnits:
-		"Read what to translate for one caption language: per asset the captions read (or the one assetId names), the transcript grouped into phrase units, each with its id, its span in the asset's source seconds and its text. A unit is a sentence or a run of speech between pauses, never a single word, so translate each one as a whole. By default only the units with no text yet in that language, so a translation sent in batches resumes where it stopped; includeTranslated returns the done ones too, with their translation. Translate them yourself, then store them with putCaptionTranslation.",
-	putCaptionTranslation:
-		"Store your translation of caption units for one asset in a language layer: `units` lists each unit as { id, text }: its id from getCaptionTranslationUnits and your translation of it. It merges into the layer, which the first call creates, so send long transcripts in batches. language is the layer's code (fr, pt-BR); label is the name the editor's language picker shows, such as Français (default: the code). Unknown unit ids refuse the whole call. The transcript is never changed: this is a separate layer the captions can show. It does not switch the captions to it: setCaptionSettings with this language does.",
-	removeCaptionTranslation:
-		"Delete one caption language layer. The transcript is untouched, and captions that showed this language go back to the transcript's own.",
+		"Read the captions: whether they show (enabled), the project's `look` ({ id, name, source }, or null while the project still has an old style, which `legacyStyle` names), how they look (font, weight, size, colour, plate and its opacity), where they sit (anchorV/insetY, anchorH/insetX), how many words show at once, and the lane they read (resolvedLane: the recording's speech, or the voiceover tracks'). captionedAssets lists the transcripts they are drawn from, and `warning` says when they are on with nothing to show. choices lists what setCaptionSettings accepts: choices.looks (every look you can choose, as { id, name, source }: the five that ship with the app, then the owner's own, which ownLooksNote says when they could not be read), choices.fonts (the families fontFamily takes; on a project with a look they leave out the four with no Greek letters) and plates. `lines` is what plays: one entry per caption line the video shows, in ruler seconds (startSec, endSec), with its assetId, `readOnly` (an inserted word's line: look, do not edit), `words` ({ wordId, text, hidden, doubt }) and `hiddenWords` (left out of that line, kept in the transcript). The assetId and wordId are what cutCaptionLine, joinCaptionLines, hideCaptionWords and fixCaptionWords take. `doubt` marks a word worth a second look because the transcriber's confidence in it was low or the script nearly matched its phrase; the editor's spell check is its own and is not in it. `lines` is empty when `linesNote` says why. fromSec and toSec (ruler seconds) keep the lines that play any of that window; at most 300 lines come back, then `linesTruncated` and `nextFromSec`: pass that as fromSec for the rest. lineRules, maxCharsPerLine, keepPunctuation and breakAtPunctuation are the line rules, and `script` is the caption script (setCaptionScript), or null. A line an emphasis touches also has `emphasis` ({ id, kind, suggested, fromWordId, toWordId, drawn }: drawn is false for a suggestion not yet kept, when the look does not draw that kind, or when another entry took the line); the top-level `emphasis` is { color, kinds }, the project's look's emphasis colour and the kinds it allows (kinds is empty for a look with none, and emphasis is null with no look), and choices.emphasisPacks names the Calm, Strong and All packs of kinds. An emphasis entry also reads drawn: false when a Title, Lower third or Follow card makes the subtitle step aside over its words. A line a speech graphic stands on also has `graphics` ({ id, kind, fromWordId, toWordId, drawn }): drawn false means the graphic is stored but not drawn (no look, a kind this build does not know, or nothing to show). A line whose captions are up here has `up: true`. choices.graphics is { kinds: [{ kind, words: [min, max] }], rowsMax }: the graphic kinds and the word count each takes, and the most rows of a Steps list.",
+	setCaptionSettings: `Turn the captions on or off, and set how they look and where they sit, as the editor's Captions pane does. Only the fields you pass change. \`look\` (an id from getCaptions choices.looks) chooses a look first: it dresses the whole subtitle (font, colours, plate, size, where it sits, how the lines break and how they move), moves the project to the new line rules and shows the transcript's own words. It replaces the project's old style, and the line cuts, joins and hidden words stay. The look is the project's own copy: \`plate\` then picks what is behind the text (none, dark, light) and recolours text that would vanish on it, and any other field you pass wins over both and Customizes that copy (the look it came from, and every other project, are unchanged). fontSize is px at a 1080-high frame (${CAPTION_FONT_SIZE_MIN}–${CAPTION_FONT_SIZE_MAX}), color a #rrggbb hex, plateOpacity ${CAPTION_PLATE_OPACITY_MIN}–${CAPTION_PLATE_OPACITY_MAX}. fontFamily is one of choices.fonts; on a project with a look it may also be the name of a font installed on the machine that runs OpenScreen (CF Asty Std Black, say), at most 80 characters: the export draws Geologica Black on a Mac that has no such font. Lora, Oswald, Caveat and IBM Plex Mono have no Greek letters and are refused on a project with a look (the result says so), and a font from this Mac needs a look first. anchorV pins the caption block to the bottom or top edge, and insetY is its distance from that edge in % of the frame height (0–${CAPTION_INSET_Y_MAX}); anchorH pins it left, centre or right, and insetX (0–${CAPTION_INSET_X_MAX} % of the frame width) is ignored when it is centred. With a look, a position is kept for the video's current shape only (landscape or portrait). minWordsPerLine and maxWordsPerLine (${CAPTION_WORDS_PER_LINE_MIN}–${CAPTION_WORDS_PER_LINE_MAX}) bound how many words show at once (the new line rules read only the maximum, so a minimum above it is allowed there; the old rules read both and refuse it; a look keeps no minimum, and one you pass is named under \`ignored\`; so is a leftover style or language argument, which no longer exist, with a note in \`ignoredNote\`). The line rules: maxCharsPerLine (${CAPTION_MAX_CHARS_PER_LINE_MIN}–${CAPTION_MAX_CHARS_PER_LINE_MAX}) is how many letters a line holds, keepPunctuation (at most 8 characters, "" keeps none) lists the marks that stay on screen, and breakAtPunctuation starts a new line at a mark; passing any of them moves a project made before the line engine to the new line rules (lineRules in the result), and no other field does. lane picks whose speech is captioned: the recording's, or the voiceover tracks' (it falls back to the recording when there is none, and resolvedLane says so). emphasisKinds (ids, at most 16) sets the emphasis kinds the look allows, in the order the look draws them (choices.emphasisPacks names the Calm, Strong and All packs; an id that is no kind is named under \`ignored\`), and emphasisColor (#rrggbb) its accent color (the Box fill follows it when it was the same); both need a look, apply after \`look\` and are refused on a project with no look. A project with no look keeps its old stored settings, and every field above but \`look\` still writes them. Captions are drawn from the transcript, so they need one; enabled captions are burnt into the export.`,
 	setVocabulary: `Set the project's vocabulary: the names and technical terms Whisper is primed with on every transcription of this project, so it spells them right (at most ${VOCABULARY_MAX_CHARS} characters, read as a plain list such as "OpenScreen, Vulkan, whisper.cpp"). An empty string clears it. It changes no existing transcript: transcribe the asset again for that. getCurrentDocument reports it as vocabulary.`,
+	cutCaptionLine: `End a caption line after one word, as the line list's Cut does: \`wordId\` becomes the last word of its line and what follows starts the next one. Take \`assetId\` and \`wordId\` from getCaptions (lines[].assetId, words[].wordId). It changes how the captions group the words and nothing else: the transcript's text and timings, and the film, are untouched. It moves a project made before the line engine to the new line rules (lineRules in the result), because a cut means nothing to the old grouping. A word that already ends its line changes nothing (changed: false). An unknown assetId or wordId, and an inserted (generated) asset or word, are refused by name and nothing is modified. Ids are at most ${CAPTION_ID_MAX} characters.`,
+	joinCaptionLines: `Keep the words from \`fromWordId\` to \`toWordId\` (transcript order, both included) together on one caption line, so that a name or a phrase is not split across two lines. Take the ids from getCaptions. By default (\`alone\` true, or left out) the run sits on a line of its own, as the line list's Keep on one line does: a cut goes before the first word and after the last, and every word between is joined to the next. With \`alone\` false it only joins, as the line list's Join with the next line does for one gap: the gap after each word from \`fromWordId\` up to the one before \`toWordId\` is joined, and no cut is added at either end, so the line's ends stay as the line rules (and his own cuts) leave them. To join two neighbouring lines, pass the last word of the first as \`fromWordId\` and the first word of the next as \`toWordId\`. \`fromWordId\` must come before \`toWordId\` (a reversed range is refused). One word (the same id twice) keeps just that word on a line of its own with \`alone\` true, and with \`alone\` false has no gap inside it, so nothing changes. Only the grouping changes: text, timings and the film are untouched, and a project made before the line engine moves to the new line rules (lineRules in the result). An unknown id, and an inserted (generated) asset or word, are refused by name and nothing is modified. Ids are at most ${CAPTION_ID_MAX} characters.`,
+	hideCaptionWords: `Leave words out of the captions, or put them back (\`hidden\` true or false), as the line list's hide does: it is for a word that should not be on screen (a stutter, a filler) while the speech stays in the film. The transcript keeps the words, and a hidden word is listed in its line's hiddenWords in getCaptions so it can be shown again. This is not removeWords, which cuts the speech out of the film and the transcript. Words already as asked change nothing (changed: false). A project made before the line engine moves to the new line rules (lineRules in the result). An unknown id, and an inserted (generated) asset or word, are refused by name and nothing is modified. \`wordIds\` takes at most ${CAPTION_WORD_IDS_MAX} words, and ids are at most ${CAPTION_ID_MAX} characters.`,
+	fixCaptionWords: `Correct what the captions say for words the transcriber misheard, as the line list's word edit does: it rewrites the TRANSCRIPT's text for the words in \`wordIds\` (one asset's, in the order of the transcript), like setWordText, but several at once and in the caption's own terms. It never cuts video, never changes a timing and never changes how many words there are. \`text\` is split on white space: each word takes one token in order and the last takes all that is left, so a name with a space in it lands in one word; a word that gets no token is hidden (it keeps its text), and an empty \`text\` hides all of them. It compares EXACTLY with each word's current text: case, tonos and punctuation count, so «πρώτο» over «πρωτο» is a fix and the very same text is not (changed: false). So pass the transcript's own words, as getCaptions \`lines\` shows them, with the correction applied, not a retyped sentence. The result lists each word's text after the fix. A project made before the line engine moves to the new line rules (lineRules in the result) only when something changed. An unknown id, and an inserted (generated) asset or word, are refused by name and nothing is modified. \`wordIds\` takes at most ${CAPTION_WORD_IDS_MAX} words, ids are at most ${CAPTION_ID_MAX} characters and \`text\` at most ${CAPTION_FIX_TEXT_MAX} characters.`,
+	matchCaptionScript:
+		"Spell the transcript's words from the project's script, as the pane's Match the script button does: the teleprompter's scenes and the script part of the caption script (setCaptionScript). It corrects SPELLING only: it never adds a word, moves one in time or changes a word the user typed, and a phrase that does not read like the script is left as it is. It matches every recording on the captions' lane that has a transcript, in one edit, and reports `corrected`: how many words it rewrote. A word it only leaves out of the captions (the speaker said one the script has not) is not counted, so 0 does not always mean nothing changed. Refused, saying what to set, when there is no script. The same match already runs whenever a transcription lands.",
+	setCaptionScript: `Set the caption script: the text of the pane's script box, which spells the transcript when matchCaptionScript runs (and on every transcription), and marks which words are NOT doubts in getCaptions. A line whose comma-separated pieces are all five words or fewer is read as KEY WORDS (names and terms to spell right, such as "Filmareto, Κοσμοντάτα") and spells nothing out; any other line is script, read sentence by sentence in the order it will be said. The result's scriptWords and keyWords say how the text was read. It does not change the transcript: matchCaptionScript does. An empty text clears the script; the same text changes nothing (changed: false). The text is at most ${CAPTION_SCRIPT_MAX} characters. getCaptions reports it as script.`,
+	setCaptionEmphasis: `Give caption words an emphasis graphic, as the line list's Emphasis menu does: the words fromWordId to toWordId of assetId (ids from getCaptions lines; toWordId defaults to fromWordId) become Wide, Capitals, Serif word, Box, Key word in line, Counter or Invert, whichever of emphasis.kinds you name, or \`auto\` (the default) picks the one that fits the frame. The words around it in the same caption line become small lines above and below it, and the subtitle steps aside while it shows. An emphasis that touches the new one is replaced. It needs a look with that kind; a wrong number of words for the kind is refused. Nothing in the film or the transcript changes. Ids are at most ${CAPTION_ID_MAX} characters.`,
+	removeCaptionEmphasis: `Remove one emphasis by its id (lines[].emphasis[].id in getCaptions). Ids are at most ${CAPTION_ID_MAX} characters.`,
+	suggestCaptionEmphasis:
+		'Mark the words that deserve emphasis, by the rules of the Filmareto Captions plugin (numbers with their noun, the script box\'s key words, English terms, strong words, long nouns, with at least 6 s between big ones). The marks are suggestions: they are listed in getCaptions but not drawn until kept. Replaces earlier suggestions, keeps the ones already kept. Refused with "Choose a look first" on a project with no look.',
+	keepCaptionEmphasis: `Keep suggested emphasis so it is drawn: the ids given (entryIds, from lines[].emphasis[].id in getCaptions), or every suggestion of the asset, or of the project when nothing is given. Ids are at most ${CAPTION_ID_MAX} characters.`,
+	setCaptionGraphic: `Put a graphic on spoken words, as the Captions list's Graphic menu does: the words fromWordId to toWordId of assetId (ids from getCaptions lines) get a Pill (a price or a tool name, stays as long as the line), a Steps list row (one card, one row per call, at most ${GRAPHIC_ROWS_MAX} rows, each row appears on its word), a Title, a Lower third (name and role) or a Follow card (name and tag), dressed by the project's look. The text defaults to the words themselves. Title, Lower third and Follow replace the subtitle while they show. It needs a look. Nothing in the film or the transcript changes. \`kind\` is pill, steps, title, lower-third or follow (choices.graphics in getCaptions has the word counts each takes); \`text\` is a pill's or title's text, or a steps row's own text (at most ${GRAPHIC_TEXT_MAX} characters, never blank); \`name\`, \`role\` and \`tag\` are at most ${GRAPHIC_NAME_MAX} characters and only the kinds that have them take them. A graphic of the same kind on the same words is replaced. Ids are at most ${CAPTION_ID_MAX} characters.`,
+	removeCaptionGraphic: `Remove one speech graphic by its id (graphics[].id in listCaptionGraphics, or lines[].graphics[].id in getCaptions), or with rowWordId only the Steps row that starts on that word (the last row removes the list). An unknown id changes nothing (changed: false). Ids are at most ${CAPTION_ID_MAX} characters.`,
+	listCaptionGraphics: `List the speech graphics of the project: id, kind, fromWordId, toWordId, fields, rows (Steps), startSec and endSec in source seconds, and drawn (false when the kind is unknown, a needed field is empty, or the project has no look). With no look the entries are still listed, with a note to choose a look first. Read-only.`,
+	setCaptionsUp: `Put the captions of a stretch of speech up here, at the top of the frame, as the Captions list's Captions up here does: the lines whose first word is from fromWordId to toWordId (toWordId defaults to fromWordId) of assetId, with their emphasis and graphics. \`up\` false (default true) puts them back. It needs a look. A stretch already as asked changes nothing (changed: false). Ids are at most ${CAPTION_ID_MAX} characters.`,
+	applyLookToGraphics:
+		"Dress the titles, PiPs and arrows already on the timeline with the project's look, as the Captions pane's Apply look to graphics button does. A blur, a plain picture and an auto-caption line are never touched. Keycaps need a canvas, so they are only counted (counts.keycapsLeft), not redrawn: the editor's button redraws them. It needs a look. Nothing changes when everything already has the look (changed: false).",
+	saveCaptionLook: `Keep this project's look for later projects, as the Captions pane's Save as my look does: it saves the look the project has now (customised or not, with its positions) as one of the owner's own looks, under \`name\` (at most ${LOOK_NAME_MAX} characters, with no line breaks). A name an own look already has, in any case, replaces that look (\`replaced\` is true and its id is reused); the name of a look that ships with the app gets a number, and \`name\` in the result is what was kept. A project with no look (an old style) is refused with "Choose a look first": choose one with setCaptionSettings look. The project itself is not changed. The saved look appears in getCaptions choices.looks, and setCaptionSettings look takes its id (\`saved\` in the result) on any project. An own look lives in the app, not in the project: restoreCheckpoint and the editor's undo do not take a save (or a replace by name) back, and there is no tool that deletes an own look (the Captions pane does).`,
 };
 
 // ponytail: mutable document holder so a write-tool that updates the snapshot
@@ -330,7 +375,21 @@ export interface ToolRuntime {
 	cameraSegmentation?: () => SegmentationSupport;
 	/** Asks the compositor to check an effect's WGSL. */
 	checkShaderEffect?: ShaderEffectChecker;
+	/** The owner's own looks: the file in the app's data folder. Absent where nothing keeps them
+	 *  (a test, the workbench): the caption tools then see the five that ship and no more, and
+	 *  saveCaptionLook answers that nothing was saved. */
+	looks?: LooksRuntime;
 }
+
+/**
+ * The tools that name the owner's own looks (an id to choose, a list to show, a name to check),
+ * so the async wrapper reads the file before the synchronous executor.
+ */
+const TOOLS_READING_LOOKS: ReadonlySet<string> = new Set([
+	"getCaptions",
+	"setCaptionSettings",
+	"saveCaptionLook",
+]);
 
 /**
  * The tools whose RESULT depends on the recorded pointer track, so the async
@@ -443,13 +502,78 @@ export async function runDocumentTool(
 					await runtime.checkShaderEffect(effectSource.code, effectSource.params),
 				)
 			: undefined;
-	return executeAgentTool(document, name, JSON.stringify(args ?? {}), {
+	// A write that edits is refused before it runs, so its call has no use for the file.
+	const looks =
+		runtime.looks && TOOLS_READING_LOOKS.has(name) && (editsAllowed || !isMutatingTool(name))
+			? await readOwnLooks(runtime.looks)
+			: undefined;
+	const execution = executeAgentTool(document, name, JSON.stringify(args ?? {}), {
 		editsAllowed,
 		cursorTelemetry: { availableByAssetId: runtime.availableByAssetId, load },
 		cameraSegmentation: runtime.cameraSegmentation,
 		checkShaderEffect,
 		autoZooms,
+		...looks,
 	});
+	return execution.sideEffect ? performSideEffect(execution, runtime) : execution;
+}
+
+/**
+ * The owner's own looks as the caption tools are told of them: the list, or why it could not be
+ * read. `LooksStore.list` rejects on a failure of the disk (never on what the file holds), and a
+ * rejection must not take the tool with it: the tool then says the looks were not read, which is not
+ * the same as "there are none".
+ */
+async function readOwnLooks(
+	looks: LooksRuntime,
+): Promise<{ myLooks: Look[] } | { myLooksError: string }> {
+	try {
+		return { myLooks: await looks.list() };
+	} catch (error) {
+		return { myLooksError: looksFailureMessage(error) };
+	}
+}
+
+/**
+ * The one thing a tool asks the runtime to do besides changing the document: keep a look. The
+ * executor has answered as if it were done; here it is done, or the answer is replaced by the
+ * failure, so a model is never told a look was saved when it was not.
+ *
+ * `LooksStore.save` decides what a taken name means under its own lock (a look of that name keeps
+ * its id), so the id and `replaced` the executor guessed from the list it was given are corrected
+ * from the list the save answered.
+ */
+async function performSideEffect(
+	execution: AgentToolExecution,
+	runtime: ToolRuntime,
+): Promise<AgentToolExecution> {
+	const effect = execution.sideEffect;
+	if (!effect) return execution;
+	const notSaved = (reason: string): AgentToolExecution => ({
+		ok: false,
+		resultJson: JSON.stringify({ error: `The look was not saved: ${reason.replace(/\.$/, "")}.` }),
+	});
+	if (!runtime.looks) {
+		return notSaved("this app has no store for your own looks here");
+	}
+	let after: Look[];
+	try {
+		after = await runtime.looks.save(effect.look);
+	} catch (error) {
+		return notSaved(looksFailureMessage(error));
+	}
+	const kept =
+		after.find((look) => look.id === effect.look.id) ??
+		after.find((look) => sameLookName(look.name, effect.look.name));
+	const payload = JSON.parse(execution.resultJson) as Record<string, unknown>;
+	if (kept && kept.id !== effect.look.id) {
+		payload.saved = kept.id;
+		payload.replaced = true;
+	}
+	// Done: nothing after this performs it again.
+	const done: AgentToolExecution = { ...execution, resultJson: JSON.stringify(payload) };
+	delete done.sideEffect;
+	return done;
 }
 
 /** The timeline wand's plan (`collectAutoZoomSuggestionsForDocument`), each recording's
@@ -571,12 +695,26 @@ export const TOOL_ARG_SCHEMAS: ReadonlyArray<readonly [string, z.ZodObject]> = [
 	["removeClip", removeClipArgs],
 	["setAspectRatio", setAspectRatioArgs],
 	["setEditorSettings", setEditorSettingsArgs],
+	["setCameraRotation", setCameraRotationArgs],
 	["getCaptions", getCaptionsArgs],
-	["setCaptionSettings", setCaptionSettingsArgs],
-	["getCaptionTranslationUnits", getCaptionTranslationUnitsArgs],
-	["putCaptionTranslation", putCaptionTranslationArgs],
-	["removeCaptionTranslation", removeCaptionTranslationArgs],
+	["setCaptionSettings", setCaptionSettingsToolArgs],
 	["setVocabulary", setVocabularyArgs],
+	["cutCaptionLine", cutCaptionLineArgs],
+	["joinCaptionLines", joinCaptionLinesArgs],
+	["hideCaptionWords", hideCaptionWordsArgs],
+	["fixCaptionWords", fixCaptionWordsArgs],
+	["matchCaptionScript", matchCaptionScriptArgs],
+	["setCaptionScript", setCaptionScriptArgs],
+	["saveCaptionLook", saveCaptionLookArgs],
+	["setCaptionEmphasis", setCaptionEmphasisArgs],
+	["removeCaptionEmphasis", removeCaptionEmphasisArgs],
+	["suggestCaptionEmphasis", suggestCaptionEmphasisArgs],
+	["keepCaptionEmphasis", keepCaptionEmphasisArgs],
+	["setCaptionGraphic", setCaptionGraphicArgs],
+	["removeCaptionGraphic", removeCaptionGraphicArgs],
+	["listCaptionGraphics", listCaptionGraphicsArgs],
+	["setCaptionsUp", setCaptionsUpArgs],
+	["applyLookToGraphics", applyLookToGraphicsArgs],
 ];
 
 /**
@@ -618,6 +756,8 @@ export interface InvokeArgs {
 	cameraSegmentation?: () => SegmentationSupport;
 	/** Injected the same way: the compositor's check of an effect's WGSL. */
 	checkShaderEffect?: ShaderEffectChecker;
+	/** Injected the same way: the owner's own looks. */
+	looks?: LooksRuntime;
 }
 
 /** One cheap probe per asset, run before the tools are built so the very first
@@ -694,6 +834,7 @@ export async function invokeOpenScreenAgent(args: InvokeArgs): Promise<InvokeRes
 		availableByAssetId,
 		cameraSegmentation: args.cameraSegmentation,
 		checkShaderEffect: args.checkShaderEffect,
+		looks: args.looks,
 	});
 	const agent = createAgent({
 		model: chatModel,

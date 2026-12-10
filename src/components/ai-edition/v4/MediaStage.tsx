@@ -14,6 +14,7 @@ import { toast } from "sonner";
 import { Tooltip } from "@/components/ui/tooltip";
 import { toFileUrl } from "@/components/video-editor/projectPersistence";
 import { useI18n, useScopedT } from "@/contexts/I18nContext";
+import { rotationOfPicture } from "@/lib/ai-edition/document/cameraRotation";
 import { documentWithoutAsset } from "@/lib/ai-edition/document/removeAsset";
 import { VOCABULARY_MAX_CHARS, withVocabulary } from "@/lib/ai-edition/document/transcript";
 import type { AxcutAsset, AxcutTranscript, TranscriptLanguageCode } from "@/lib/ai-edition/schema";
@@ -43,6 +44,7 @@ import {
 	TranscriptionStatusDot,
 	useTranscriptionLabel,
 } from "../TranscriptionStatus";
+import { TurnedVideo } from "../TurnedVideo";
 import styles from "./EditorShellV4.module.css";
 
 const ASSET_MIME = "application/x-axcut-asset";
@@ -327,7 +329,9 @@ export function MediaStage({
 												style={{ background: THUMB_GRADIENTS[i % THUMB_GRADIENTS.length] }}
 											>
 												{asset.kind === "video" && asset.originalPath ? (
-													<video
+													<TurnedVideo
+														// A take that is its own camera may be turned: its thumbnail is upright.
+														rotation={rotationOfPicture(asset, "main")}
 														className={styles.mediaThumbFrame}
 														src={`${toFileUrl(asset.originalPath)}#t=0.5`}
 														preload="metadata"

@@ -1,7 +1,7 @@
+import type { Look } from "../lib/ai-edition/looks/model";
 import {
 	type AiEditionAssetResult,
 	type AiEditionCaptionReadResult,
-	type AiEditionCaptionTranslateResult,
 	type AiEditionChatBudget,
 	type AiEditionChatCompactResult,
 	type AiEditionChatResult,
@@ -363,24 +363,27 @@ export const nativeBridgeClient = {
 				action: "chat.compactNow",
 				payload: { projectId, sessionId },
 			}),
-		/** Translate transcript segments for the caption layer through the
-		 *  configured chat provider. Returns segmentId → translated text; the
-		 *  caller stores it in the caption translation layer. */
+		/** "Let Claude read the captions": one pass of Claude on the user's own plan over the words
+		 *  (`at` is when each is said, in ms of its recording). It answers the times of the key
+		 *  words (`keys`), an emoji for the phrases that deserve one (`emoji`, keyed by time) and
+		 *  the words it would correct (`fixes`); the caller writes, nothing here touches the
+		 *  transcript. See `electron/ai-edition/caption-reader.ts`. */
 		readCaptions: (words: Array<{ at: number; text: string }>) =>
 			requireNativeBridgeData<AiEditionCaptionReadResult>({
 				domain: "aiEdition",
 				action: "captions.read",
 				payload: { words },
 			}),
-		translateCaptions: (input: {
-			segments: Array<{ id: string; text: string }>;
-			targetLanguage: string;
-			sourceLanguage?: string;
-		}) =>
-			requireNativeBridgeData<AiEditionCaptionTranslateResult>({
+		/** Which of the words the macOS Greek dictionary rejects, each with up to four
+		 *  suggestions, keyed by the word as sent. `{}` when nothing is wrong, and when the
+		 *  check cannot run (not macOS, no helper): it never fails the caller. Send each word
+		 *  as `bareWord(text)` (as written, tonos and case kept, punctuation off) and take the
+		 *  keys of the answer unchanged as `captionDoubts`'s `misspelled`. */
+		checkSpelling: (words: string[]) =>
+			requireNativeBridgeData<Record<string, string[]>>({
 				domain: "aiEdition",
-				action: "captions.translate",
-				payload: input,
+				action: "captions.checkSpelling",
+				payload: { words },
 			}),
 	},
 	/** Style presets. `create` and `rename` reject with a `NativeBridgeRequestError` whose
@@ -425,6 +428,27 @@ export const nativeBridgeClient = {
 			requireNativeBridgeData<StylePresetRevealResult>({
 				domain: "presets",
 				action: "reveal",
+				payload: { id },
+			}),
+	},
+	/** The owner's own looks (`looks.json`). Every call answers the whole list, every look read
+	 *  through `readLook`. `save` replaces the look with the same id, else adds one. */
+	looks: {
+		list: () =>
+			requireNativeBridgeData<Look[]>({
+				domain: "looks",
+				action: "list",
+			}),
+		save: (look: Look) =>
+			requireNativeBridgeData<Look[]>({
+				domain: "looks",
+				action: "save",
+				payload: { look },
+			}),
+		delete: (id: string) =>
+			requireNativeBridgeData<Look[]>({
+				domain: "looks",
+				action: "delete",
 				payload: { id },
 			}),
 	},

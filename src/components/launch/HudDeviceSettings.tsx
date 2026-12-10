@@ -1,10 +1,12 @@
-import { Check, X } from "lucide-react";
-import { memo, useEffect, useRef } from "react";
+import { Check, RotateCcw, RotateCw, X } from "lucide-react";
+import { type CSSProperties, memo, useEffect, useRef } from "react";
 import { useAudioLevelMeter } from "../../hooks/useAudioLevelMeter";
 import type { CameraDevice } from "../../hooks/useCameraDevices";
+import { useCameraPreviewShape } from "../../hooks/useCameraPreviewShape";
 import { useCameraPreviewStream } from "../../hooks/useCameraPreviewStream";
 import type { MicrophoneDevice } from "../../hooks/useMicrophoneDevices";
 import { WEBCAM_QUALITY_IDS, type WebcamQualityId } from "../../hooks/webcamCaptureTarget";
+import { type QuarterTurns, turnCamRotationAsSeen } from "../../lib/camRotation";
 import { Tooltip } from "../ui/tooltip";
 import styles from "./LaunchWindow.module.css";
 
@@ -29,6 +31,11 @@ export interface HudDeviceSettingsLabels {
 	checkingForUpdates: string;
 	cameraQuality: string;
 	cameraQualityOptions: Record<WebcamQualityId, string>;
+	cameraRotate: string;
+	cameraRotateLeft: string;
+	cameraRotateRight: string;
+	/** Shown in place of the control where a turned camera cannot be shown. */
+	cameraRotationUnsupported: string;
 }
 
 /** Segmented input-level bar, driven by the live analyser. */
@@ -50,10 +57,13 @@ function CameraPreview({
 	stream,
 	error,
 	unavailableLabel,
+	rotation,
 }: {
 	stream: MediaStream | null;
 	error: string | null;
 	unavailableLabel: string;
+	/** The turn that makes the camera's picture upright; the preview shows it turned. */
+	rotation: QuarterTurns;
 }) {
 	const videoRef = useRef<HTMLVideoElement | null>(null);
 
@@ -66,6 +76,10 @@ function CameraPreview({
 		};
 	}, [stream]);
 
+	// After the effect above, so the element has its stream before it is asked what shape it is.
+	const shape = useCameraPreviewShape(videoRef, error ? null : stream, rotation);
+	const quarterTurn = rotation === 90 || rotation === 270;
+
 	if (error || !stream) {
 		return (
 			<div className={styles.cameraPreview}>
@@ -74,8 +88,24 @@ function CameraPreview({
 		);
 	}
 
+	// The frame is the box, in the shape of the picture AS TURNED; the video inside it is laid out
+	// as the camera delivers it (sides swapped for a quarter turn) and turned to fill the frame.
 	// No <track>: this is a live self-view with no audio and nothing to caption.
-	return <video ref={videoRef} className={styles.cameraPreview} autoPlay muted playsInline />;
+	return (
+		<div
+			className={`${styles.cameraPreviewFrame} ${quarterTurn ? styles.cameraPreviewFrameQuarter : ""}`}
+			style={shape.style}
+		>
+			<video
+				ref={videoRef}
+				className={`${styles.cameraPreviewVideo} ${quarterTurn ? styles.cameraPreviewVideoQuarter : ""} ${shape.portrait ? styles.cameraPreviewPortrait : ""}`}
+				style={{ "--cam-turn": `${rotation}deg` } as CSSProperties}
+				autoPlay
+				muted
+				playsInline
+			/>
+		</div>
+	);
 }
 
 /**
@@ -102,6 +132,10 @@ export const HudDeviceSettings = memo(function HudDeviceSettings({
 	checkingForUpdates,
 	cameraQuality,
 	onSelectCameraQuality,
+	cameraRotation,
+	rotationSupported,
+	rotationLocked,
+	onSelectCameraRotation,
 	onSelectMic,
 	onSelectCamera,
 	onCheckForUpdates,
@@ -124,6 +158,13 @@ export const HudDeviceSettings = memo(function HudDeviceSettings({
 	checkingForUpdates: boolean;
 	cameraQuality: WebcamQualityId;
 	onSelectCameraQuality: (quality: WebcamQualityId) => void;
+	/** The turn that makes the chosen camera's picture upright (a camera on its side). */
+	cameraRotation: QuarterTurns;
+	/** False where a turned camera cannot be shown: the control gives way to a notice. */
+	rotationSupported: boolean;
+	/** A take is running: turning the camera then is refused, so the buttons are off. */
+	rotationLocked: boolean;
+	onSelectCameraRotation: (rotation: QuarterTurns) => void;
 	onSelectMic: (device: MicrophoneDevice) => void;
 	onSelectCamera: (device: CameraDevice) => void;
 	onCheckForUpdates: () => void;
@@ -248,6 +289,49 @@ export const HudDeviceSettings = memo(function HudDeviceSettings({
 							</button>
 						);
 					})}
+					{/* Below the quality, because it also qualifies the camera picked above: a camera
+					    on its side delivers a sideways picture, and this turns it upright. The preview
+					    is a mirror, so each arrow turns it the way it points (`turnCamRotationAsSeen`). */}
+					<div className={styles.hudModalMeterRow}>
+						<span className={styles.hudModalMeterLabel}>{labels.cameraRotate}</span>
+					</div>
+					{rotationSupported ? (
+						<div className={styles.cameraRotateRow} role="group" aria-label={labels.cameraRotate}>
+							<Tooltip content={labels.cameraRotateLeft} side="top">
+								<button
+									type="button"
+									aria-label={labels.cameraRotateLeft}
+									data-testid="camera-rotate-left"
+									disabled={rotationLocked}
+									onClick={() =>
+										onSelectCameraRotation(turnCamRotationAsSeen(cameraRotation, "left", true))
+									}
+									className={styles.cameraRotateButton}
+								>
+									<RotateCcw size={14} />
+								</button>
+							</Tooltip>
+							<span className={styles.cameraRotateAngle} data-testid="camera-rotation-angle">
+								{cameraRotation}°
+							</span>
+							<Tooltip content={labels.cameraRotateRight} side="top">
+								<button
+									type="button"
+									aria-label={labels.cameraRotateRight}
+									data-testid="camera-rotate-right"
+									disabled={rotationLocked}
+									onClick={() =>
+										onSelectCameraRotation(turnCamRotationAsSeen(cameraRotation, "right", true))
+									}
+									className={styles.cameraRotateButton}
+								>
+									<RotateCw size={14} />
+								</button>
+							</Tooltip>
+						</div>
+					) : (
+						<div className={styles.hudModalHint}>{labels.cameraRotationUnsupported}</div>
+					)}
 					<div className={styles.hudModalMeterRow}>
 						<span className={styles.hudModalMeterLabel}>{labels.preview}</span>
 					</div>
@@ -255,6 +339,7 @@ export const HudDeviceSettings = memo(function HudDeviceSettings({
 						stream={stream}
 						error={previewError}
 						unavailableLabel={labels.previewUnavailable}
+						rotation={rotationSupported ? cameraRotation : 0}
 					/>
 				</>
 			) : null}

@@ -2,6 +2,11 @@ import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
+import {
+	type QuarterTurns,
+	rotationOfPicture,
+	turnedSize,
+} from "../../src/lib/ai-edition/document/cameraRotation";
 import type { AxcutDocument } from "../../src/lib/ai-edition/schema";
 import { type CursorKind, DATA_STRIDE, writeDataFile } from "../../src/lib/resolve-export/dataFile";
 import { type ManifestMedia, writeTimelineManifest } from "../../src/lib/resolve-export/manifest";
@@ -314,6 +319,8 @@ async function run(
 			endSec?: number;
 			key?: string;
 			frames?: number;
+			/** The picture's user turn, baked into the copy: Resolve knows nothing of it. */
+			rotation?: QuarterTurns;
 		},
 	): Promise<string> => {
 		const parsed = path.parse(src);
@@ -329,6 +336,7 @@ async function run(
 			opts.speed === 1 &&
 			opts.startSec === undefined &&
 			opts.endSec === undefined &&
+			!opts.rotation &&
 			canCloneVideo(timing ?? null);
 		const name = uniqueName(names, `${prefix}${parsed.name}`, clone ? parsed.ext : ".mov");
 		const dst = path.join(mediaDir, name);
@@ -339,14 +347,30 @@ async function run(
 		return addMedia({ key: name, path: dst, kind: "video" });
 	};
 
+	// The turn of each file, from the asset it belongs to: a take's own picture ("main", also a
+	// camera-only take, which rides V2) or its camera file ("camera"). A picture with none is 0.
+	// The sample data already describe the upright picture (the stored size is upright), so the
+	// copy Resolve gets must be turned to match.
+	const screenRotation = (src: string): QuarterTurns | undefined => {
+		const asset = doc.assets.find((a) => a.originalPath === src);
+		return (asset && rotationOfPicture(asset, "main")) || undefined;
+	};
+	const cameraRotation = (src: string): QuarterTurns | undefined => {
+		const asset = doc.assets.find((a) => a.cameraTrack?.sourcePath === src);
+		return (asset && rotationOfPicture(asset, "camera")) || undefined;
+	};
+
 	const screenMedia = new Map<string, string>();
 	for (const src of screenSources) {
-		screenMedia.set(src, await videoMedia(src, "", { speed: 1 }));
+		screenMedia.set(src, await videoMedia(src, "", { speed: 1, rotation: screenRotation(src) }));
 		tick("screen");
 	}
 	const cameraMedia = new Map<string, string>();
 	for (const src of cameraSources) {
-		cameraMedia.set(src, await videoMedia(src, "cam-", { speed: 1 }));
+		cameraMedia.set(
+			src,
+			await videoMedia(src, "cam-", { speed: 1, rotation: cameraRotation(src) }),
+		);
 		tick("camera");
 	}
 
@@ -374,6 +398,7 @@ async function run(
 				key: seg.key,
 				// Exactly the plan's frames: a piece one frame short or long would shift its neighbours.
 				frames: seg.frames,
+				rotation: screenRotation(seg.mediaSourcePath),
 			}),
 		);
 		tick("retime");
@@ -396,6 +421,7 @@ async function run(
 					endSec: camEnd,
 					key: seg.camera.key,
 					frames: seg.camera.frames,
+					rotation: cameraRotation(seg.camera.mediaSourcePath),
 				}),
 			);
 			tick("retime");
@@ -499,13 +525,19 @@ async function run(
 	const sizeOf = async (
 		file: string,
 		known: { width?: number; height?: number } | null | undefined,
+		rotation?: QuarterTurns,
 	): Promise<{ w: number; h: number }> => {
+		// A stored size is already the upright picture's.
 		if (known?.width && known?.height) return { w: known.width, h: known.height };
-		const cached = sizeCache.get(file);
-		if (cached) return cached;
-		const probed = (await probeVideoSize(ffmpeg, file)) ?? { w: 0, h: 0 };
-		sizeCache.set(file, probed);
-		return probed;
+		let probed = sizeCache.get(file);
+		if (!probed) {
+			probed = (await probeVideoSize(ffmpeg, file)) ?? { w: 0, h: 0 };
+			sizeCache.set(file, probed);
+		}
+		// A probed size is the file's own: the prepared copy is turned, so its sides are too.
+		if (!rotation) return probed;
+		const turned = turnedSize({ width: probed.w, height: probed.h }, rotation);
+		return { w: turned.width, h: turned.height };
 	};
 
 	const screenDataPaths = new Map<string, string>();
@@ -514,13 +546,21 @@ async function run(
 
 	for (const seg of plan.segments) {
 		const asset = doc.assets.find((a) => a.originalPath === seg.mediaSourcePath);
-		const screenSize = await sizeOf(seg.mediaSourcePath, asset?.video);
+		const screenSize = await sizeOf(
+			seg.mediaSourcePath,
+			asset?.video,
+			screenRotation(seg.mediaSourcePath),
+		);
 		let camSize = { w: 0, h: 0 };
 		if (seg.camera) {
 			const camAsset = doc.assets.find(
 				(a) => a.cameraTrack?.sourcePath === seg.camera?.mediaSourcePath,
 			);
-			camSize = await sizeOf(seg.camera.mediaSourcePath, camAsset?.cameraTrack);
+			camSize = await sizeOf(
+				seg.camera.mediaSourcePath,
+				camAsset?.cameraTrack,
+				cameraRotation(seg.camera.mediaSourcePath),
+			);
 		}
 		const { frame0, times } = segmentSourceTimes(
 			seg,

@@ -1,0 +1,28 @@
+/* The larger model switch under the script box: a label with its switch, and one muted line under
+   them. Free rows on the pane, no card, spaced like the script box above it. */
+
+.row {
+	display: flex;
+	flex-direction: column;
+	gap: var(--sp-1);
+	margin: var(--sp-1) var(--sp-4) var(--sp-3);
+	padding: var(--sp-2) 0;
+}
+
+.head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--sp-3);
+}
+
+.label {
+	font: 500 var(--fs-app) var(--font-body);
+	color: var(--fg-2);
+}
+
+.hint {
+	margin: 0;
+	font: 400 12px/1.5 var(--font-body);
+	color: var(--muted);
+}

@@ -86,15 +86,14 @@ The `maxTokens` floor is Anthropic-wire-only by design: the OpenAI-shaped transp
 
 An unrecognised provider reaching `createLocalProviderChatModel` throws rather than silently defaulting to OpenAI.
 
-Three call sites share that factory:
+Two call sites share that factory:
 
 | Caller | What it does |
 |---|---|
 | [`deep-agent/service.ts`](../../electron/ai-edition/deep-agent/service.ts) `invokeOpenScreenAgent` | The chat agent. Builds a fresh `createDeepAgent` per turn with the timeline tools bound; each turn is single-shot (no checkpointer yet). |
 | [`chat-service.ts`](../../electron/ai-edition/chat-service.ts) `tryCompactSession` | One-shot summary of older turns for context compaction. A failure here is swallowed — it must not break the chat turn. |
-| [`caption-translate.ts`](../../electron/ai-edition/caption-translate.ts) | One-shot caption translation. Deliberately not the agent loop: a pure text transform has no reason to hold document-mutating tools. |
 
-`messageContentToText` flattens LangChain `MessageContent` for the two one-shot callers without dragging in the agent tool graph.
+`messageContentToText` flattens LangChain `MessageContent` for the one-shot caller without dragging in the agent tool graph.
 
 ## Reasoning effort
 

@@ -504,6 +504,29 @@ impl Player {
         });
     }
 
+    /// The user's turn of the active clip's files, from the scene's clip list (the only place
+    /// rotation travels): `screen_rotation` for the screen path (a camera-only take included),
+    /// `webcam_rotation` for a real camera file. The held frames turn at once. Called wherever the
+    /// active clip or the scene changes, next to `set_programme_clock`. macOS only: the other
+    /// decoders do not turn frames yet.
+    #[cfg(target_os = "macos")]
+    pub unsafe fn apply_clip_rotation(&mut self, scene: Option<&Scene>, clip_index: usize) {
+        // A clip the scene does not list (or no scene) has no turn: a pooled or reused decoder
+        // must not keep the previous clip's.
+        let (screen_turns, webcam_turns) = scene
+            .and_then(|s| s.clips.get(clip_index))
+            .map_or((0, 0), |c| (c.screen_rotation, c.webcam_rotation));
+        if let Err(e) = self.sdec.set_user_rotation(screen_turns) {
+            eprintln!("[live] rotation écran {screen_turns} : {e:#}");
+        }
+        // The stand-in is never drawn (`webcam_frame`): turning it would only cost a pass.
+        if self.webcam_decoder_is_real {
+            if let Err(e) = self.wdec.set_user_rotation(webcam_turns) {
+                eprintln!("[live] rotation caméra {webcam_turns} : {e:#}");
+            }
+        }
+    }
+
     /// Temps programme de la frame écran courante : fonction de son seul pts, donc identique
     /// qu'on y arrive en lecture (`step`) ou par un seek (`present_frame`).
     pub unsafe fn programme_time(&self) -> Option<f32> {
@@ -1521,6 +1544,8 @@ unsafe fn advance_to_next_scene_clip(
             *active_clip_index = next_index;
             comp.set_scene(Some(scene_for_clip(scene, *active_clip_index)));
             player.set_programme_clock(Some(scene), *active_clip_index);
+            #[cfg(target_os = "macos")]
+            player.apply_clip_rotation(Some(scene), *active_clip_index);
             // Réutilise le curseur préchargé s'il est disponible (voir plus haut) — sinon
             // (préchargement pas encore prêt / raté) on retombe sur la lecture synchrone
             // habituelle, comme avant cette optimisation.
@@ -1849,6 +1874,10 @@ unsafe fn render_thread(
         // précédents) : à recalculer dès que l'un des deux change.
         if clip_changed || scene_changed {
             player.set_programme_clock(full_scene.as_ref(), active_clip_index);
+            // The rotation of the clip's files lives in the same scene entry, and a pooled or
+            // prefetched pair arrives without it: set it here too, before anything is composed.
+            #[cfg(target_os = "macos")]
+            player.apply_clip_rotation(full_scene.as_ref(), active_clip_index);
         }
 
         // résolution cible du preview (le canvas Electron) → force le recadrage des
@@ -2396,6 +2425,84 @@ pub fn run_standalone(_screen: &str, _webcam: &str, _cursor_json: &str) -> anyho
 mod tests {
     use super::{open_settle_window, should_settle, SETTLE_STEP, SETTLE_WINDOW};
     use std::time::Instant;
+
+    /// The preview's half of the rotation: the active clip's entry in the scene turns the active
+    /// decoders, and the frame on screen turns at once (a paused preview recomposes it). The
+    /// no-camera stand-in is left alone: it is never drawn.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_scene_rotation_turns_the_active_decoders_and_the_held_frame() {
+        use crate::frame_rotation::test_support::fixtures;
+        let (Some(fx), Ok(gpu)) = (fixtures(), crate::d3d::Gpu::create(false)) else {
+            eprintln!("pas de ffmpeg ou de device Metal — test sauté");
+            return;
+        };
+        let path = fx.path("sideways_h264.mp4");
+        let scene = |rotation: u16| {
+            crate::scene::Scene::from_json(&format!(
+                r##"{{"clips":[{{"screenPath":"{path}","webcamPath":"","sourceStartSec":0,"sourceEndSec":0.5,"webcamOffsetSec":0,"screenRotation":{rotation},"webcamRotation":180}}],
+                "layout":{{"preset":"no-webcam","webcamSize":1,"webcamShape":"rectangle","webcamMirror":false,"webcamPosition":null,"webcamReactiveZoom":false}},
+                "effects":{{"padding":0,"blur":false,"shadow":0,"roundnessFrac":0,"motionBlur":0}},
+                "background":{{"kind":"color","color":"#000000"}},"zoomRegions":[],
+                "cursor":{{"show":false,"size":1,"smoothing":0,"motionBlur":0,"clickBounce":0,"clipToBounds":false,"theme":"default"}},
+                "cropByClip":[null],"output":{{"width":320,"height":640,"fps":10}}}}"##
+            ))
+            .expect("scene")
+        };
+        unsafe {
+            let mut player = super::Player::open(&path, "", &gpu).expect("player");
+            assert!(player.seek_active(0.0).expect("seek"));
+            let dims = |p: &super::Player| ((*p.sdec.cur_frame()).width, (*p.sdec.cur_frame()).height);
+            assert_eq!(dims(&player), (128, 64), "sideways as stored");
+            player.apply_clip_rotation(Some(&scene(90)), 0);
+            assert_eq!(player.sdec.rotation_turns(), 90);
+            assert_eq!(dims(&player), (64, 128), "the held frame turned at once");
+            assert_eq!(player.wdec.rotation_turns(), 0, "the stand-in is not turned");
+            player.apply_clip_rotation(Some(&scene(0)), 0);
+            assert_eq!(dims(&player), (128, 64), "back to the file as stored");
+            // A clip index the scene does not list, or no scene: no turn, not the last one.
+            player.apply_clip_rotation(Some(&scene(90)), 0);
+            player.apply_clip_rotation(Some(&scene(90)), 3);
+            assert_eq!(player.sdec.rotation_turns(), 0, "a missing clip keeps no turn");
+            player.apply_clip_rotation(Some(&scene(90)), 0);
+            player.apply_clip_rotation(None, 0);
+            assert_eq!(player.sdec.rotation_turns(), 0, "no scene keeps no turn");
+        }
+    }
+
+    /// A screen take with its own camera file: `webcamRotation` turns the camera decoder,
+    /// `screenRotation` the screen one, and neither borrows the other's.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_camera_file_turns_by_the_webcam_rotation_only() {
+        use crate::frame_rotation::test_support::fixtures;
+        let (Some(fx), Ok(gpu)) = (fixtures(), crate::d3d::Gpu::create(false)) else {
+            eprintln!("pas de ffmpeg ou de device Metal — test sauté");
+            return;
+        };
+        let screen = fx.path("sideways_h264.mp4");
+        let camera = fx.path("sideways_hevc10.mov");
+        let scene = crate::scene::Scene::from_json(&format!(
+            r##"{{"clips":[{{"screenPath":"{screen}","webcamPath":"{camera}","sourceStartSec":0,"sourceEndSec":0.5,"webcamOffsetSec":0,"screenRotation":0,"webcamRotation":90}}],
+            "layout":{{"preset":"picture-in-picture","webcamSize":1,"webcamShape":"rectangle","webcamMirror":false,"webcamPosition":null,"webcamReactiveZoom":false}},
+            "effects":{{"padding":0,"blur":false,"shadow":0,"roundnessFrac":0,"motionBlur":0}},
+            "background":{{"kind":"color","color":"#000000"}},"zoomRegions":[],
+            "cursor":{{"show":false,"size":1,"smoothing":0,"motionBlur":0,"clickBounce":0,"clipToBounds":false,"theme":"default"}},
+            "cropByClip":[null],"output":{{"width":320,"height":640,"fps":10}}}}"##
+        ))
+        .expect("scene");
+        unsafe {
+            let mut player = super::Player::open(&screen, &camera, &gpu).expect("player");
+            assert!(player.webcam_decoder_is_real());
+            assert!(player.seek_active(0.0).expect("seek"));
+            player.apply_clip_rotation(Some(&scene), 0);
+            assert_eq!((player.sdec.rotation_turns(), player.wdec.rotation_turns()), (0, 90));
+            let cam = player.webcam_frame(player.sdec.cur_frame());
+            assert_eq!(((*cam).width, (*cam).height), (64, 128), "the camera frame on screen is upright");
+            let scr = player.sdec.cur_frame();
+            assert_eq!(((*scr).width, (*scr).height), (128, 64), "the screen keeps its own turn (none)");
+        }
+    }
 
     /// Le bug d'origine : en pause, un seul recompose par changement, donc le masque de
     /// segmentation (asynchrone, 3 composes de latence) n'arrivait jamais avant un scrub.

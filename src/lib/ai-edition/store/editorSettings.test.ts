@@ -17,6 +17,8 @@ import {
 	patchClipLook,
 	patchEditorSettings,
 	SEGMENT_LOOK_KEYS,
+	webcamMaskFor,
+	webcamRoundnessPatch,
 } from "./editorSettings";
 
 const baseDoc: AxcutDocument = {
@@ -153,6 +155,102 @@ describe("getEditorSettings", () => {
 	});
 });
 
+describe("webcamMaskFor", () => {
+	const PORTRAIT = { width: 1080, height: 1920 };
+	const maskOf = (
+		legacyEditor: Record<string, unknown> | null,
+		layoutPreset = "picture-in-picture",
+	) => webcamMaskFor(getEditorSettings({ ...baseDoc, legacyEditor }), PORTRAIT, layoutPreset);
+
+	it("gives a portrait camera nobody gave a mask its own shape, at that shape's rounding", () => {
+		expect(maskOf(null)).toEqual({ shape: "rectangle", roundness: 0.4 });
+		expect(maskOf({ padding: 40 })).toEqual({ shape: "rectangle", roundness: 0.4 });
+	});
+
+	it("leaves what the project stored as it is", () => {
+		expect(maskOf({ webcamMaskShape: "square" })).toEqual({ shape: "square", roundness: 0.3 });
+		expect(maskOf({ webcamMaskShape: "circle" })).toEqual({ shape: "square", roundness: 1 });
+		expect(maskOf({ webcamMaskShape: "rectangle" })).toEqual({
+			shape: "rectangle",
+			roundness: 0.3,
+		});
+		expect(maskOf({ webcamRoundness: 0.9 })).toEqual({ shape: "square", roundness: 0.9 });
+	});
+
+	it("leaves every other layout, and every other camera, on the factory square", () => {
+		for (const preset of ["dual-frame", "vertical-stack", "cutout-stack", "free-layout"]) {
+			expect(maskOf(null, preset)).toEqual({ shape: "square", roundness: 0.7 });
+		}
+		const settings = getEditorSettings(baseDoc);
+		for (const camera of [{ width: 1920, height: 1080 }, { width: 1080, height: 1080 }, null]) {
+			expect(webcamMaskFor(settings, camera, "picture-in-picture")).toEqual({
+				shape: "square",
+				roundness: 0.7,
+			});
+		}
+	});
+});
+
+describe("webcamRoundnessPatch", () => {
+	const PORTRAIT = { width: 1080, height: 1920 };
+	const LANDSCAPE = { width: 1920, height: 1080 };
+	const patchFor = (
+		legacyEditor: Record<string, unknown> | null,
+		camera: { width: number; height: number },
+	) => {
+		const settings = getEditorSettings({ ...baseDoc, legacyEditor });
+		return webcamRoundnessPatch(
+			settings,
+			webcamMaskFor(settings, camera, "picture-in-picture"),
+			0.5,
+		);
+	};
+
+	it("writes only the roundness for a landscape camera nobody gave a mask", () => {
+		// Strict: no `webcamMaskShape` key at all, not even an undefined one.
+		expect(patchFor(null, LANDSCAPE)).toStrictEqual({ webcamRoundness: 0.5 });
+		const written = patchEditorSettings(
+			{ ...baseDoc, legacyEditor: null },
+			patchFor(null, LANDSCAPE),
+		);
+		expect(written.legacyEditor).toStrictEqual({ webcamRoundness: 0.5 });
+	});
+
+	it("writes the shape on show with the roundness for a portrait camera nobody gave a mask", () => {
+		expect(patchFor(null, PORTRAIT)).toStrictEqual({
+			webcamRoundness: 0.5,
+			webcamMaskShape: "rectangle",
+		});
+		// The box does not jump to the factory square under the slider.
+		const settings = getEditorSettings(
+			patchEditorSettings({ ...baseDoc, legacyEditor: null }, patchFor(null, PORTRAIT)),
+		);
+		expect(webcamMaskFor(settings, PORTRAIT, "picture-in-picture")).toEqual({
+			shape: "rectangle",
+			roundness: 0.5,
+		});
+	});
+
+	it("writes only the roundness once a mask is stored, whatever the camera", () => {
+		for (const camera of [LANDSCAPE, PORTRAIT]) {
+			expect(patchFor({ webcamMaskShape: "square" }, camera)).toStrictEqual({
+				webcamRoundness: 0.5,
+			});
+			expect(patchFor({ webcamRoundness: 0.2 }, camera)).toStrictEqual({ webcamRoundness: 0.5 });
+		}
+	});
+
+	it("keeps a landscape camera's clip look to the roundness: no square pinned on the clip", () => {
+		const doc = {
+			...baseDoc,
+			timeline: { ...baseDoc.timeline, clips: [{ id: "c1" }, { id: "c2" }] },
+			legacyEditor: null,
+		} as unknown as typeof baseDoc;
+		const next = patchClipLook(doc, "c2", patchFor(null, LANDSCAPE));
+		expect(next.timeline.clips[1]).toEqual({ id: "c2", look: { webcamRoundness: 0.5 } });
+	});
+});
+
 describe("patchEditorSettings", () => {
 	it("writes a single field and leaves others intact", () => {
 		const next = patchEditorSettings(baseDoc, { backgroundBlur: 0.5 });
@@ -269,6 +367,46 @@ describe("patchEditorSettings", () => {
 		// A stored rectangle keeps the rounding it drew; nothing stored is the factory square.
 		expect(read({ webcamMaskShape: "rectangle" })).toEqual(["rectangle", 0.3]);
 		expect(read({})).toEqual(["square", 0.7]);
+	});
+
+	it("tells a mask somebody stored from the factory square nobody chose", () => {
+		const chosen = (legacyEditor: Record<string, unknown> | null) =>
+			getEditorSettings({ ...baseDoc, legacyEditor }).webcamMaskChosen;
+		// Nothing stored: the default, whatever else the project holds.
+		expect(chosen(null)).toBe(false);
+		expect(chosen({})).toBe(false);
+		expect(chosen({ padding: 40, webcamLayoutPreset: "picture-in-picture" })).toBe(false);
+		expect(DEFAULT_EDITOR_SETTINGS.webcamMaskChosen).toBe(false);
+		// A shape this build knows is a choice, the square the factory draws included.
+		for (const webcamMaskShape of ["square", "circle", "rectangle", "rounded"]) {
+			expect(chosen({ webcamMaskShape })).toBe(true);
+		}
+		// So is a roundness, on its own.
+		expect(chosen({ webcamRoundness: 0.7 })).toBe(true);
+		expect(chosen({ webcamRoundness: 0 })).toBe(true);
+		// A value no build reads is not.
+		expect(chosen({ webcamMaskShape: "blob", webcamRoundness: "round" })).toBe(false);
+		expect(chosen({ webcamMaskShape: undefined, webcamRoundness: Number.NaN })).toBe(false);
+	});
+
+	it("reads a clip's own mask as a choice of that clip alone", () => {
+		const doc = { ...baseDoc, legacyEditor: { padding: 40 } };
+		expect(getClipEditorSettings(doc, {}).webcamMaskChosen).toBe(false);
+		expect(getClipEditorSettings(doc, { look: { padding: 10 } }).webcamMaskChosen).toBe(false);
+		expect(
+			getClipEditorSettings(doc, { look: { webcamMaskShape: "square" } }).webcamMaskChosen,
+		).toBe(true);
+		expect(getEditorSettings(doc).webcamMaskChosen).toBe(false);
+	});
+
+	it("keeps the flag out of what is written to disk", () => {
+		// A patch writes only keys of the stored shape: the flag is read, never written.
+		const patched = patchEditorSettings(baseDoc, { webcamMaskShape: "square" });
+		expect(patched.legacyEditor).toEqual({ webcamMaskShape: "square" });
+		expect(getEditorSettings(patched).webcamMaskChosen).toBe(true);
+		const untouched = patchEditorSettings(baseDoc, { padding: 40 });
+		expect(untouched.legacyEditor).toEqual({ padding: 40 });
+		expect(getEditorSettings(untouched).webcamMaskChosen).toBe(false);
 	});
 
 	it("reads a camera size outside the slider's 15–60% into it", () => {

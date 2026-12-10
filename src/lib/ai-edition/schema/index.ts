@@ -86,6 +86,28 @@ export const wordSchema = z
 		// future TTS pass will read to know which words it has to speak.
 		originalText: z.string().optional(),
 		source: z.enum(["asr", "user", "synth"]).optional(),
+		// How the CAPTIONS treat this word, not what it says. All four are `true` or absent,
+		// never `false` (an empty object is dropped); `captions/wordEdits.ts` and
+		// `captions/captionsUp.ts` set them.
+		// `breakAfter` cuts the line after the word, `noBreak` joins it to the next one,
+		// `hidden` leaves it out of the captions while the transcript keeps it, `up` puts the
+		// line that starts at this word (and the graphics on it) at the top of the frame.
+		// Additive, no
+		// schemaVersion bump: an older build drops the key on save.
+		caption: z
+			.object({
+				breakAfter: z.literal(true).optional(),
+				noBreak: z.literal(true).optional(),
+				hidden: z.literal(true).optional(),
+				up: z.literal(true).optional(),
+			})
+			.optional(),
+		// How sure the transcriber was of the word, 0..1. Absent when it did not say.
+		// Additive, no schemaVersion bump.
+		confidence: z.number().min(0).max(1).optional(),
+		// The text was set by matching the caption script (`project.captionScript`), not typed
+		// by the user and not heard. Additive, no schemaVersion bump.
+		fix: z.literal("script").optional(),
 	})
 	.refine((data) => data.endSec >= data.startSec, {
 		message: "endSec must be greater than or equal to startSec",
@@ -113,13 +135,38 @@ export const transcriptSchema = z.object({
 	sourceJsonPath: z.string().optional(),
 	segments: z.array(transcriptSegmentSchema).default([]),
 	words: z.array(wordSchema).default([]),
+	// Caption emphasis: ranges of words given another graphic. Kept as `unknown[]` on purpose, so
+	// one bad entry never refuses the file; `captions/emphasis/model.ts` (`readEmphasis`) validates
+	// it on read. Additive, no schemaVersion bump: an older build drops the key on save.
+	emphasis: z.array(z.unknown()).optional(),
+	// Speech graphics (pill, steps, title, lower third, follow): additive, no schemaVersion bump, an
+	// older build drops the key on save. Kept as `unknown[]`, validated by `captions/graphics/model.ts`.
+	graphics: z.array(z.unknown()).optional(),
 });
+
+// The clockwise quarter turns that make a media file's picture upright, on top of whatever the
+// container already says (a phone's rotation tag): 0, 90, 180, 270. A fact about one FILE, which
+// is why it lives on the asset's picture and not in a look. See `document/cameraRotation.ts`,
+// the only writer.
+export const quarterTurnsSchema = z.union([
+	z.literal(0),
+	z.literal(90),
+	z.literal(180),
+	z.literal(270),
+]);
 
 export const assetVideoSchema = z.object({
 	codec: z.string().default("unknown"),
+	// With `rotation`, the picture AS SHOWN: the file's size, turned by it. A file turned a quarter
+	// turn stores width and height swapped, so every reader of them sees the upright picture.
 	width: z.number().int().nonnegative().default(0),
 	height: z.number().int().nonnegative().default(0),
 	fps: z.number().nonnegative().default(0),
+	// The take's OWN picture turned upright: a take that is the camera (`mainTakeIsCamera`) is
+	// drawn through the screen path, so its turn is here, not on `cameraTrack`. Optional, absent
+	// for 0 and on every document written before it: additive, so no schema-version bump, and an
+	// older build simply drops the key on save.
+	rotation: quarterTurnsSchema.optional(),
 });
 
 export const assetAudioSchema = z.object({
@@ -154,6 +201,13 @@ export const cameraTrackSchema = z
 		// build simply drops the key on save. The fallback stays for that window.
 		width: z.number().int().positive().optional(),
 		height: z.number().int().positive().optional(),
+		// The camera file turned upright, in clockwise quarter turns (a camera mounted on its
+		// side). `width`/`height` above are then the picture AS SHOWN, the file's size turned by
+		// this, so nothing that lays the camera out has to know about it. Optional, absent for 0
+		// and on every document written before it: additive, no schema-version bump, and an older
+		// build drops the key on save. A screen take's camera only: a take that is its own camera
+		// carries its turn on `video.rotation`.
+		rotation: quarterTurnsSchema.optional(),
 	})
 	.nullable()
 	.default(null);
@@ -540,6 +594,10 @@ export const annotationRegionSchema = endGteStart(
 		// what it hides, and every annotation saved before frame placement existed. See
 		// `annotations/placement.ts`.
 		space: z.literal("frame").optional(),
+		// A look's stand-in family for a title font the Mac may lack (the compositor falls back to it).
+		fontFallback: z.string().max(120).optional(),
+		// The key a keycap shows, kept apart from its text so a look can restyle it.
+		keycapToken: z.string().max(16).optional(),
 		// At least 0 too, except for an arrow: see the refine below.
 		position: z.object({
 			x: z.number().max(100),
@@ -554,6 +612,13 @@ export const annotationRegionSchema = endGteStart(
 		annotationSource: z.enum(["auto-caption", "keycap"]).optional(),
 		/** The keycaps of one key combination, which move and scale together. */
 		annotationGroup: z.string().optional(),
+		/** A hook on the Hooks track: the hook it belongs to (its regions move, hide the subtitles
+		 *  and are removed as one) and its style family, read through `hookFamilyOf`. A build
+		 *  without hooks drops the key and draws the region as a plain title. */
+		hook: z.object({ id: z.string().min(1), family: z.string() }).optional(),
+		/** A graphic drawn behind the speaker: the camera's person mask is laid back over it.
+		 *  Where there is no camera, or no mask yet, it is drawn on top as before. */
+		behind: z.boolean().optional(),
 		figureData: figureDataSchema,
 		blurData: blurDataSchema,
 		pipData: pipDataSchema,
@@ -801,6 +866,14 @@ const documentSchemaShape = z.object({
 		// Names and terms passed to Whisper as its initial prompt (issue #1023).
 		// Additive, so no schemaVersion bump: an older build drops the key on save.
 		vocabulary: z.string().optional(),
+		// What the video is meant to say, written by the user, for the captions to match the
+		// transcript against. Additive, no schemaVersion bump: an older build drops the key on save.
+		captionScript: z.string().optional(),
+		// The look the video's subtitles are dressed in (`looks/model.ts`). `unknown` on purpose: a
+		// look is validated by `readLook` where it is read, because one that fails a strict schema
+		// would refuse the whole project file. Additive, no schemaVersion bump: an older build
+		// drops the key on save.
+		look: z.unknown().optional(),
 	}),
 	assets: z.array(assetSchema).default([]),
 	transcript: transcriptSchema.nullable().default(null),

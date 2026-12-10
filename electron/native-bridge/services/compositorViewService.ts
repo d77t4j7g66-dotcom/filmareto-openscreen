@@ -152,6 +152,10 @@ function resolveCursorSpritePaths(
  *  process, and the renderer has no business knowing the on-disk layout. */
 const SEGMENTATION_MODEL_ASSET = "mediapipe/selfie_segmentation/selfie_segmentation_landscape.onnx";
 
+/** How many font names one `fontsInstalled` call answers: the pane asks about a look's three
+ *  fonts and the font picker's own entry, never a whole library. */
+const FONTS_INSTALLED_MAX = 20;
+
 export function resolveSceneAssetPaths(sceneJson: string): string {
 	try {
 		const scene = JSON.parse(sceneJson) as {
@@ -626,6 +630,45 @@ export class CompositorViewService {
 		// The model is resolved by this process, not the addon, so it is checked here — and it
 		// is the same lookup `resolveSceneAssetPaths` performs, so the two cannot disagree.
 		return resolveSceneAssetPath(SEGMENTATION_MODEL_ASSET) ? "ready" : "no-model";
+	}
+
+	/** Which of `names` are installed on this machine, for the Captions pane's font picker and
+	 *  its missing-font note. At most {@link FONTS_INSTALLED_MAX} names are answered: the payload
+	 *  comes over IPC, so anything that is not a list is `{}`, an entry that is not a string is
+	 *  ignored, and the first {@link FONTS_INSTALLED_MAX} strings are asked about.
+	 *
+	 *  `true` is the answer whenever the machine cannot say: no addon, an older `.node` with no
+	 *  `fontInstalled`, a call that throws. A broken probe must never claim a font is missing,
+	 *  because the pane would then tell the user their font is gone. Only a plain `false` from
+	 *  the addon reads as missing.
+	 *
+	 *  The addon's answer is "can the compositor draw this font": a family the app ships is
+	 *  always `true`, whatever the machine has installed; any other name is up to the platform
+	 *  (CoreText on macOS, `false` on Windows and Linux, which cannot ask the OS and draw the
+	 *  fallback for it in text that carries one, as a look's does). */
+	fontsInstalled(names: string[]): Record<string, boolean> {
+		const asked = (Array.isArray(names) ? names : [])
+			.filter((name): name is string => typeof name === "string")
+			.slice(0, FONTS_INSTALLED_MAX);
+		const addon = this.ensureAddon();
+		const probe =
+			typeof addon?.fontInstalled === "function" ? addon.fontInstalled.bind(addon) : null;
+		let warned = false;
+		// `fromEntries` defines own properties, so a name like "__proto__" stays an answer.
+		return Object.fromEntries(
+			asked.map((name): [string, boolean] => {
+				if (!probe) return [name, true];
+				try {
+					return [name, probe(name) !== false];
+				} catch (err) {
+					if (!warned) {
+						warned = true;
+						console.warn("[compositor-view] fontInstalled failed:", err);
+					}
+					return [name, true];
+				}
+			}),
+		);
 	}
 
 	/** Checks an agent-written effect's WGSL in the compositor (`docs/shader-effects.md`, E.3): the

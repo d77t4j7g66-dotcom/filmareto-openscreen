@@ -21,12 +21,14 @@ import {
 } from "react";
 import type { CropRegion } from "@/components/video-editor/types";
 import { useScopedT } from "@/contexts/I18nContext";
+import { type QuarterTurns, turnedSize } from "@/lib/ai-edition/document/cameraRotation";
 import type { AxcutClip } from "@/lib/ai-edition/schema";
 import { formatSeconds } from "@/lib/ai-edition/timeline/format";
 import type { RecordingKind } from "@/lib/recordingStart";
 import { cropDraftFromRegion, cropDraftToPct, previewBoxStyle } from "./cropDraft";
 import styles from "./NewEditorShell.module.css";
 import { ChoiceRow } from "./RightPanes";
+import { TurnedVideo } from "./TurnedVideo";
 import type { VideoSource } from "./VirtualPreview";
 
 interface BaseModalProps {
@@ -766,6 +768,12 @@ interface EditClipModalProps extends BaseModalProps {
 	clip: AxcutClip | null;
 	assetMeta: AssetMeta | null;
 	videoSources: VideoSource[];
+	/**
+	 * The clockwise quarter turns from the clip's file to its upright picture (a take that is its
+	 * own camera, filmed on its side). The preview shows the turned picture, and the crop is drawn
+	 * and stored on that one.
+	 */
+	rotation?: QuarterTurns;
 	/** `cropRegion` is `undefined` when the crop section wasn't touched (Reset
 	 * back to the clip's stored value) — the caller can skip the write in that
 	 * case — and `null` when the user explicitly reset it to "no crop". */
@@ -785,6 +793,7 @@ export function EditClipModal({
 	clip,
 	assetMeta,
 	videoSources,
+	rotation = 0,
 	onApply,
 }: EditClipModalProps) {
 	const t = useScopedT("editor");
@@ -873,13 +882,15 @@ export function EditClipModal({
 		const onMetadata = () => {
 			v.pause();
 			if (v.videoWidth > 0 && v.videoHeight > 0) {
-				setVideoAspectRatio(v.videoWidth / v.videoHeight);
+				// The element reports the FILE's size; the crop is of the turned picture.
+				const upright = turnedSize({ width: v.videoWidth, height: v.videoHeight }, rotation);
+				setVideoAspectRatio(upright.width / upright.height);
 			}
 		};
 		if (v.readyState >= 1) onMetadata();
 		else v.addEventListener("loadedmetadata", onMetadata, { once: true });
 		return () => v.removeEventListener("loadedmetadata", onMetadata);
-	}, [open, clip]);
+	}, [open, clip, rotation]);
 
 	if (!clip) return null;
 
@@ -1140,8 +1151,9 @@ export function EditClipModal({
 		>
 			<div ref={cropFrameRef} style={previewBoxStyle(videoAspectRatio)}>
 				{cropPreviewSource ? (
-					<video
+					<TurnedVideo
 						ref={cropVideoRef}
+						rotation={rotation}
 						src={cropPreviewSource.src}
 						muted
 						playsInline

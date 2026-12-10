@@ -1,0 +1,31 @@
+[
+	{
+		"space": "frame",
+		"verticalAlign": "bottom",
+		"id": "caption-0",
+		"startMs": 0,
+		"endMs": 2400,
+		"type": "text",
+		"content": "bonjour à tous",
+		"position": {
+			"x": 5,
+			"y": 66.61111111111111
+		},
+		"size": {
+			"width": 90,
+			"height": 20.88888888888889
+		},
+		"style": {
+			"color": "#ffffff",
+			"backgroundColor": "rgba(0, 0, 0, 0.55)",
+			"fontSize": 48,
+			"fontFamily": "Inter",
+			"fontWeight": "bold",
+			"fontStyle": "normal",
+			"textDecoration": "none",
+			"textAlign": "center",
+			"textAnimation": "none"
+		},
+		"zIndex": 100000
+	}
+]

@@ -383,3 +383,21 @@ describe("recording frame through the CLI export path", () => {
 		expect(getEditorSettings(migrate({ frame: "holo-visor" } as never)).frame).toBe("none");
 	});
 });
+
+describe("normalizeProjectEditor keeps a title's new fields bounded", () => {
+	const region = (extra: Record<string, unknown>) =>
+		normalizeProjectEditor({
+			annotationRegions: [
+				{ id: "a", startMs: 0, endMs: 1000, type: "text", content: "x", ...extra },
+			],
+		} as never).annotationRegions[0] as { fontFallback?: string; keycapToken?: string };
+
+	it("keeps a font fallback and a short token, cuts a long token, drops a long fallback", () => {
+		expect(region({ fontFallback: "Geologica Black", keycapToken: "Cmd" })).toMatchObject({
+			fontFallback: "Geologica Black",
+			keycapToken: "Cmd",
+		});
+		expect(region({ keycapToken: "x".repeat(40) }).keycapToken).toBe("x".repeat(16));
+		expect(region({ fontFallback: "x".repeat(121) }).fontFallback).toBeUndefined();
+	});
+});

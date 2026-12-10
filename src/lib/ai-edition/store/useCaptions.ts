@@ -9,16 +9,15 @@ import {
 	type CaptionCue,
 	type CaptionSettings,
 	type CaptionSettingsPatch,
-	type CaptionTranslations,
 	deriveCaptionCues,
 	getCaptionSettings,
 	getCaptionTranslations,
 	patchCaptionSettings,
-	putCaptionTranslation,
-	removeCaptionTranslation,
 } from "../captions";
 import { resolveCaptionLane } from "../captions/settings";
 import { resolveAspectRatioValue } from "../document/outputFormat";
+import type { Look } from "../looks/model";
+import { withLook } from "../looks/project";
 import type { AxcutDocument } from "../schema";
 import { lanePlacements } from "../timeline/aggregated-transcript";
 import { useProjectStore } from "./projectStore";
@@ -26,7 +25,6 @@ import { useEditorSettings } from "./useEditorSettings";
 
 export interface UseCaptionsResult {
 	settings: CaptionSettings;
-	translations: CaptionTranslations;
 	/** Every cue for the current document, in timeline ms. `[]` when hidden. */
 	cues: CaptionCue[];
 	/** True when there's a project loaded — the writers are no-ops otherwise. */
@@ -36,14 +34,12 @@ export interface UseCaptionsResult {
 	set: (patch: CaptionSettingsPatch) => Promise<void>;
 	setLive: (patch: CaptionSettingsPatch) => void;
 	commit: () => Promise<void>;
-	saveTranslation: (input: {
-		language: string;
-		label: string;
-		assetId: string;
-		segments: Record<string, string>;
-		model?: string;
-	}) => Promise<void>;
-	deleteTranslation: (language: string) => Promise<void>;
+	/**
+	 * Puts a look on the project: its copy in `project.look`, the line rules and the transcript's own
+	 * words (`withLook`). One undo step, which brings back the project as it was, an old style and a
+	 * translation included.
+	 */
+	chooseLook: (look: Look) => Promise<void>;
 }
 
 export function useCaptions(): UseCaptionsResult {
@@ -69,6 +65,8 @@ export function useCaptions(): UseCaptionsResult {
 		() => getCaptionSettings(document, aspectValue),
 		[document, aspectValue],
 	);
+	// Read only, for the cues: an old project that still shows a translation draws it until a look
+	// is chosen. Nothing writes one any more, and the hook no longer hands it out.
 	const translations = useMemo(() => getCaptionTranslations(document), [document]);
 	const cues = useMemo(
 		() => deriveCaptionCues(document, settings, translations),
@@ -141,44 +139,25 @@ export function useCaptions(): UseCaptionsResult {
 		await saveDocument(doc, { history: true, historyBase: base });
 	}, [saveDocument]);
 
-	const saveTranslation = useCallback<UseCaptionsResult["saveTranslation"]>(
-		async (input) => {
+	const chooseLook = useCallback(
+		async (look: Look) => {
 			const doc = useProjectStore.getState().document;
 			if (!doc) return;
-			const next = putCaptionTranslation(doc, input);
+			const next = withLook(doc, look);
 			setDocument(next, { history: false });
 			await saveDocument(next, { history: true, historyBase: doc });
 		},
 		[setDocument, saveDocument],
 	);
 
-	const deleteTranslation = useCallback(
-		async (language: string) => {
-			const doc = useProjectStore.getState().document;
-			if (!doc) return;
-			// Falling back to the original is the only sane landing spot when the
-			// language currently on screen is the one being deleted.
-			const cleared = removeCaptionTranslation(doc, language);
-			const next =
-				getCaptionSettings(cleared, aspectValue).language === language
-					? patchCaptionSettings(cleared, { language: null }, aspectValue)
-					: cleared;
-			setDocument(next, { history: false });
-			await saveDocument(next, { history: true, historyBase: doc });
-		},
-		[setDocument, saveDocument, aspectValue],
-	);
-
 	return {
 		settings,
-		translations,
 		cues,
 		hasDocument: document !== null,
 		hasTranscript,
 		set,
 		setLive,
 		commit,
-		saveTranslation,
-		deleteTranslation,
+		chooseLook,
 	};
 }

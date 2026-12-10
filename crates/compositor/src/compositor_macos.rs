@@ -347,6 +347,8 @@ pub struct Compositor {
     pipeline_fs_tex: metal::RenderPipelineState,
     /// `vs_main` + `ps_main` en additif : les échantillons de traînée du curseur.
     pipeline_add: metal::RenderPipelineState,
+    /// `vs_main` + `ps_main` with the Invert blend: a text with `blend: "difference"`.
+    pipeline_invert: metal::RenderPipelineState,
     /// `pipeline_main` et `pipeline_add` compilés AVEC les modèles 3D (`LAYER_MODELS`, cf.
     /// l'en-tête de `shaders.metal`). Les deux autres ne les ont pas ; `draw_layer` bascule sur
     /// ceux-ci le temps du draw d'un modèle (`LayerCB::needs_models`).
@@ -478,6 +480,11 @@ pub(crate) fn text_fx_of(fx: &crate::scene::SceneTextFx) -> crate::text_fx::Text
             .as_ref()
             .and_then(|p| Some((parse_hex(&p.color)?, p.radius_em, p.pad_x_em, p.pad_y_em))),
         plate_block: fx.line_plate.as_ref().is_some_and(|p| p.block),
+        plate_stroke: fx
+            .line_plate
+            .as_ref()
+            .and_then(|p| p.stroke.as_ref())
+            .and_then(|s| Some((parse_hex(&s.color)?, s.em))),
         leading: fx.leading,
         enter: fx.enter.clone(),
     }
@@ -495,6 +502,7 @@ pub(crate) fn text_spec_of(
             .unwrap_or([0.0, 0.0, 0.0, 0.0]),
         font_size_px,
         font_family: text.font_family.clone(),
+        font_fallback: text.font_fallback.clone(),
         bold: text.font_weight == "bold",
         italic: text.font_style == "italic",
         underline: text.text_decoration == "underline",
@@ -512,6 +520,7 @@ pub(crate) fn text_spec_of(
                 color: run.color.as_deref().and_then(parse_hex),
                 pill: run.pill.as_deref().and_then(parse_hex),
                 font_family: run.font_family.clone(),
+                font_fallback: run.font_fallback.clone(),
                 size_mul: run.size_mul.unwrap_or(1.0),
                 italic: run.italic,
                 glow: run.glow.as_deref().and_then(parse_hex),
@@ -746,6 +755,9 @@ pub(crate) enum Blend {
     /// Additif pondéré par la couleur de blend : chaque échantillon de traînée entre pour
     /// `1/taps`. C'est `OMSetBlendState(blend_add, [w,w,w,w])` côté D3D11.
     Add,
+    /// White text that inverts what is behind it: `src * (1 - dst) + dst * (1 - srcAlpha)` with a
+    /// premultiplied source, i.e. `lerp(dst, 1 - dst, alpha)`. Alpha keeps the `Over` pair.
+    Invert,
 }
 
 /// `shaders.metal` avec les modèles 3D : la source dont seuls les pipelines de ces calques sont
@@ -812,11 +824,17 @@ pub(crate) fn make_pipeline(
         ca.set_rgb_blend_operation(metal::MTLBlendOperation::Add);
         ca.set_alpha_blend_operation(metal::MTLBlendOperation::Add);
         let (src, dst) = match blend {
-            Blend::Over => (metal::MTLBlendFactor::One, metal::MTLBlendFactor::OneMinusSourceAlpha),
+            Blend::Over | Blend::Invert => {
+                (metal::MTLBlendFactor::One, metal::MTLBlendFactor::OneMinusSourceAlpha)
+            }
             Blend::Add => (metal::MTLBlendFactor::BlendColor, metal::MTLBlendFactor::One),
             Blend::Replace => unreachable!(),
         };
-        ca.set_source_rgb_blend_factor(src);
+        if blend == Blend::Invert {
+            ca.set_source_rgb_blend_factor(metal::MTLBlendFactor::OneMinusDestinationColor);
+        } else {
+            ca.set_source_rgb_blend_factor(src);
+        }
         ca.set_destination_rgb_blend_factor(dst);
         ca.set_source_alpha_blend_factor(src);
         ca.set_destination_alpha_blend_factor(dst);
@@ -904,6 +922,14 @@ impl Compositor {
             metal::MTLPixelFormat::RGBA8Unorm,
             Blend::Add,
         )?;
+        let pipeline_invert = make_pipeline(
+            device,
+            &library,
+            "vs_main",
+            "ps_main",
+            metal::MTLPixelFormat::RGBA8Unorm,
+            Blend::Invert,
+        )?;
         let library_models = device
             .new_library_with_source(&msl_source_with_models(), &metal::CompileOptions::new())
             .map_err(|e| anyhow!("MTLDevice::new_library_with_source (modèles) a échoué : {e}"))?;
@@ -966,6 +992,7 @@ impl Compositor {
             pipeline_fs_uv,
             pipeline_fs_tex,
             pipeline_add,
+            pipeline_invert,
             pipeline_main_models,
             pipeline_add_models,
             layer_add: std::cell::Cell::new(false),
@@ -1912,11 +1939,17 @@ impl Compositor {
         g: &crate::frame_geometry::FrameGeometry,
         privacy: bool,
         screen: Option<(&metal::Texture, &metal::Texture)>,
+        behind: Option<bool>,
     ) -> Result<()> {
         let Some(scene) = scene else { return Ok(()) };
         let (rw, rh) = (self.render_w as f32, self.render_h as f32);
+        // `behind`: `Some(b)` keeps only the annotations whose `behind` is `b` (the pass under the
+        // speaker, then the top layer); `None` draws them all, the path from before.
         let visible = |a: &crate::scene::SceneAnnotation| {
-            t >= a.start_sec as f32 && t < a.end_sec as f32 && (a.kind == "blur") == privacy
+            t >= a.start_sec as f32
+                && t < a.end_sec as f32
+                && (a.kind == "blur") == privacy
+                && (privacy || behind.is_none_or(|b| a.behind == b))
         };
         if !scene.annotations.iter().any(visible) {
             return Ok(());
@@ -2178,10 +2211,13 @@ impl Compositor {
                     }) else {
                         continue;
                     };
-                    let anim = crate::text_anim::text_animation_state(
+                    // Only macOS draws a subtitle's own lengths; Windows and Linux keep the defaults.
+                    let anim = crate::text_anim::text_animation_timed(
                         text.animation.as_deref(),
                         (t - a.start_sec as f32) * 1000.0,
                         ((a.end_sec - a.start_sec) * 1000.0) as f32,
+                        text.animation_ms,
+                        text.animation_out_ms,
                     );
                     let anim_px = rh / crate::text_anim::ANIMATION_REFERENCE_HEIGHT;
                     // La texture déborde de la boîte de sa marge : la lumière a sa place autour.
@@ -2204,6 +2240,10 @@ impl Compositor {
                         continue;
                     }
                     enc.set_fragment_texture(2, Some(&tex));
+                    let inverts = text.blend.as_deref() == Some("difference");
+                    if inverts {
+                        enc.set_render_pipeline_state(&self.pipeline_invert);
+                    }
                     self.draw_solid(enc, &LayerCB {
                         dst: [ax, ay, aw * reveal, ah],
                         src: [0.0, 0.0, reveal, 1.0],
@@ -2212,6 +2252,9 @@ impl Compositor {
                         color: [1.0, 1.0, 1.0, anim.opacity],
                         ..Default::default()
                     });
+                    if inverts {
+                        enc.set_render_pipeline_state(&self.pipeline_main);
+                    }
                 }
                 _ => {}
             }
@@ -2234,6 +2277,12 @@ impl Compositor {
     /// `src` est le rect source en UV. L'appelant y passe la frame ENTIÈRE et non le
     /// sous-rect dessiné — cf. `pump_segmentation`.
     ///
+    /// `place` est le rect de la cible où cette frame est dessinée, en fractions de la cible
+    /// (`crate::segmentation::model_input_rect`) : la frame y garde sa forme au lieu d'être
+    /// étirée sur toute la cible, et le reste est du noir. Le même rect part au shader par
+    /// `LayerCB::trail_a`, c'est ce qui rend la lecture du masque cohérente avec ce que le
+    /// modèle a vu.
+    ///
     /// # Le readback
     ///
     /// Trois étapes, la forme prescrite par l'en-tête du module et déjà tenue par
@@ -2249,6 +2298,7 @@ impl Compositor {
         wy: &metal::Texture,
         wuv: &metal::Texture,
         src: [f32; 4],
+        place: crate::segmentation::ModelInputRect,
         width: u32,
         height: u32,
         out: &mut Vec<u8>,
@@ -2295,6 +2345,9 @@ impl Compositor {
             // Plein cadre de la cible, sans coins ni motion blur : le modèle veut l'image,
             // pas la mise en forme. `fx` reste à zéro — la branche de masque du shader ne
             // doit surtout pas se prendre sur la capture qui l'alimente.
+            //
+            // `place` est où la frame se pose dans la cible : toute la cible pour un cadre
+            // paysage, le milieu pour un portrait (le reste est le noir du clear, les barres).
             let enc = self.begin_pass(
                 cmd_buf,
                 &cap.rt,
@@ -2304,9 +2357,9 @@ impl Compositor {
             self.draw_video(
                 enc,
                 &LayerCB {
-                    dst: [0.0, 0.0, 1.0, 1.0],
+                    dst: place.as_array(),
                     src,
-                    quad_px: [width as f32, height as f32],
+                    quad_px: [width as f32 * place.w, height as f32 * place.h],
                     mode: 0.0,
                     color: [0.0, 0.0, 0.0, 1.0],
                     mb: [1.0, 1.0, 1.0, 0.0],
@@ -2412,6 +2465,7 @@ impl Compositor {
         wy: &metal::Texture,
         wuv: &metal::Texture,
         valid: [f32; 2],
+        place: crate::segmentation::ModelInputRect,
     ) -> Result<()> {
         if *self.seg_failed.borrow() {
             return Ok(());
@@ -2421,7 +2475,7 @@ impl Compositor {
         let (wants_effect, model_path) = {
             let scene = self.scene.borrow();
             match scene.as_ref().and_then(|s| s.webcam_effect.as_ref()) {
-                Some(e) if e.shader_code() > 0.0 => (true, e.model_path.clone()),
+                Some(e) if e.wants_mask() => (true, e.model_path.clone()),
                 _ => (false, None),
             }
         };
@@ -2469,11 +2523,13 @@ impl Compositor {
         let mut scratch = self.seg_scratch.borrow_mut();
         // La frame ENTIÈRE, pas le sous-rect dessiné : un crop utilisateur serré amputerait
         // le sujet en entrée du modèle, et le masque serait faux là où il compte le plus.
-        // Le shader ramène ses coordonnées dans cet espace via `fx.xy`.
+        // Le shader ramène ses coordonnées dans cet espace via `fx.xy`, puis dans le rect où
+        // la frame s'est posée via `place` (`trail_a`).
         self.capture_webcam_rgb(
             wy,
             wuv,
             [0.0, 0.0, valid[0], valid[1]],
+            place,
             crate::segmentation::MODEL_WIDTH,
             crate::segmentation::MODEL_HEIGHT,
             &mut scratch,
@@ -2755,13 +2811,17 @@ impl Compositor {
         // `tex_dims` rend (0, 0) sur une webcam absente, là où le chemin Windows divise sans
         // garde parce qu'il a toujours les deux frames.
         let w_valid = [wcw / (wtw.max(1)) as f32, wch / (wth.max(1)) as f32];
+        // Où la frame se pose dans l'entrée 256x144 du modèle : décidé ICI, une fois, pour la
+        // capture (`pump_segmentation`) comme pour la lecture du masque (`camera_layer`), qui ne
+        // peuvent ainsi pas diverger. Pleine entrée pour tout ce qui n'est pas un portrait.
+        let model_place = crate::segmentation::model_input_rect(wcw as u32, wch as u32);
 
         // Segmentation, AVANT d'ouvrir le command buffer de composition : `capture_webcam_rgb`
         // attend son propre buffer, et attendre au milieu de la frame sérialiserait CPU et GPU.
         // Dernier point où `wtw/wth/wcw/wch` sont en portée sans emprunt de `self.scene` —
         // `pump_segmentation` emprunte la scène lui-même.
         if let Some((wy, wuv)) = webcam_tex.as_ref() {
-            self.pump_segmentation(wy, wuv, w_valid)?;
+            self.pump_segmentation(wy, wuv, w_valid, model_place)?;
         }
 
         let scene_ref = self.scene.borrow();
@@ -2804,6 +2864,7 @@ impl Compositor {
                 &g,
                 false,
                 Some((&sy, &suv)),
+                None,
             )?;
             self.submit(cmd_buf);
             return Ok(());
@@ -3037,7 +3098,7 @@ impl Compositor {
         // --- flous de confidentialité : sur le métrage, AVANT le curseur (parité Windows). Le
         // curseur reste net par-dessus, et le cristal de Prism Glow, qui réfracte l'image
         // composée, n'y voit que des pixels déjà floutés.
-        self.draw_annotations(cmd_buf, &self.rt, scene_ref.as_ref(), g.source_t, g.s_ann, &g, true, None)?;
+        self.draw_annotations(cmd_buf, &self.rt, scene_ref.as_ref(), g.source_t, g.s_ann, &g, true, None, None)?;
 
         // La pointe et les clics récents, tels que les effets shader les lisent : ceux de
         // l'enregistrement, que le curseur soit dessiné ou non (`effect_pointer`).
@@ -3163,6 +3224,8 @@ impl Compositor {
         }
 
         // --- caméra : ombre PiP puis vidéo ---
+        // The person alone, as the camera was just drawn, for the graphics behind the speaker.
+        let mut person_redraw: Option<LayerCB> = None;
         let enc = self.begin_pass(cmd_buf, &self.rt, None, &self.pipeline_main)?;
         // A scene with the screen alone leaves the camera a rect of no size: nothing to draw, shadow included.
         if let (true, Some((wy, wuv))) = (lp.has_webcam && g.w_dst[2] > 0.0005, webcam_tex.as_ref()) {
@@ -3217,6 +3280,34 @@ impl Compositor {
                 );
             }
 
+            // The stroke around the camera: a solid rounded rect a border wider than the bubble, under
+            // it. Not on a cut-out, which has no bubble to outline.
+            let border = scene_ref
+                .as_ref()
+                .and_then(|s| s.layout.webcam_border_frac)
+                .filter(|f| *f > 0.0 && !is_cutout && g.shape_fade > 0.0)
+                .map(|f| f * g.frame_min_px);
+            if let Some(border) = border {
+                let color = scene_ref
+                    .as_ref()
+                    .and_then(|s| s.layout.webcam_border_color.as_deref())
+                    .and_then(parse_hex)
+                    .unwrap_or([1.0, 1.0, 1.0, 1.0]);
+                self.draw_solid(enc, &LayerCB {
+                    dst: [
+                        g.w_dst[0] - border / rw,
+                        g.w_dst[1] - border / rh,
+                        g.w_dst[2] + 2.0 * border / rw,
+                        g.w_dst[3] + 2.0 * border / rh,
+                    ],
+                    quad_px: [g.w_px[0] + 2.0 * border, g.w_px[1] + 2.0 * border],
+                    radius_px: g.w_radius + border,
+                    mode: 1.0,
+                    color: [color[0], color[1], color[2], color[3] * g.shape_fade],
+                    ..Default::default()
+                });
+            }
+
             // Fond personnalisé : on PEINT le fond dans la bulle, puis on y découpe la caméra
             // par-dessus — le mélange alpha donne `lerp(fond, caméra, personne)`, soit exactement
             // ce que la branche « mode 3 » du shader calculait, mais pour les TROIS sortes de
@@ -3258,6 +3349,9 @@ impl Compositor {
                 // plus lu, le fond ayant déjà été peint sous la caméra.
                 color: [0.0, 0.0, 0.0, 1.0],
                 fx: [w_valid[0], w_valid[1], code, blur],
+                // Où la frame s'est posée dans l'entrée du modèle, pour lire le masque au bon
+                // endroit ; nul pour une frame qui la remplit (le chemin d'avant, tel quel).
+                trail_a: model_place.lookup_uniform(),
                 src_prev: [u0, cv0, u1, cv1],
                 dst_prev: g.w_dst_prev,
                 mb: [g.mb_taps, g.mb_amount, 1.0, 0.0],
@@ -3288,9 +3382,33 @@ impl Compositor {
                 }
                 _ => self.draw_video(enc, &camera_layer(effect_code, blur_intensity), wy, wuv),
             }
+            if mask.is_some() {
+                person_redraw = Some(camera_layer(1.0, 0.0));
+            }
         }
 
         enc.end_encoding();
+
+        // --- graphics behind the speaker: drawn over the camera, then the person drawn again over
+        // them through the mask, with the same layer (zoom, crop, mirror) the camera was drawn
+        // with. No mask yet: they stay in the top layer below, drawn over him.
+        let t_now = g.source_t;
+        let behind_visible = scene_ref.as_ref().is_some_and(|s| {
+            s.annotations
+                .iter()
+                .any(|a| a.behind && t_now >= a.start_sec as f32 && t_now < a.end_sec as f32)
+        });
+        let mut top_layer: Option<bool> = None;
+        if let (true, Some(person), Some((wy, wuv))) = (behind_visible, person_redraw, webcam_tex.as_ref()) {
+            self.draw_annotations(cmd_buf, &self.rt, scene_ref.as_ref(), g.source_t, g.s_ann, &g, false, Some((&sy, &suv)), Some(true))?;
+            let enc = self.begin_pass(cmd_buf, &self.rt, None, &self.pipeline_main)?;
+            if let Some(m) = self.webcam_mask.borrow().as_ref() {
+                enc.set_fragment_texture(3, Some(&m.tex));
+            }
+            self.draw_video(enc, &person, wy, wuv);
+            enc.end_encoding();
+            top_layer = Some(false);
+        }
 
         // --- effets shader de l'agent, autour des textes selon leur cible (`docs/shader-effects.md`,
         // D.1) : `image` avant les annotations et les sous-titres, `text` sur un calque des textes
@@ -3323,7 +3441,7 @@ impl Compositor {
         // curseur (plus haut).
         let text_effects = with_target(ShaderEffectTarget::Text);
         if text_effects.is_empty() {
-            self.draw_annotations(cmd_buf, &self.rt, scene_ref.as_ref(), g.source_t, g.s_ann, &g, false, Some((&sy, &suv)))?;
+            self.draw_annotations(cmd_buf, &self.rt, scene_ref.as_ref(), g.source_t, g.s_ann, &g, false, Some((&sy, &suv)), top_layer)?;
         } else {
             // Les textes sur un calque transparent, l'effet sur ce calque seul, puis le calque
             // posé sur l'image (« over » prémultiplié, `pipeline_fs_tex`) : l'image dessous reste
@@ -3337,7 +3455,7 @@ impl Compositor {
                 &self.pipeline_main,
             )?
             .end_encoding();
-            self.draw_annotations(cmd_buf, &layer, scene_ref.as_ref(), g.source_t, g.s_ann, &g, false, Some((&sy, &suv)))?;
+            self.draw_annotations(cmd_buf, &layer, scene_ref.as_ref(), g.source_t, g.s_ann, &g, false, Some((&sy, &suv)), top_layer)?;
             for e in text_effects {
                 self.apply_shader_effect(cmd_buf, e, &layer, &fx_context(e))?;
             }
@@ -3728,6 +3846,7 @@ mod tests {
                 &y,
                 &uv,
                 [0.0, 0.0, 1.0, 1.0],
+                crate::segmentation::ModelInputRect::FULL,
                 crate::segmentation::MODEL_WIDTH,
                 crate::segmentation::MODEL_HEIGHT,
                 &mut out,
@@ -3758,6 +3877,7 @@ mod tests {
                 &y,
                 &uv,
                 [0.0, 0.0, 1.0, 1.0],
+                crate::segmentation::ModelInputRect::FULL,
                 crate::segmentation::MODEL_WIDTH,
                 crate::segmentation::MODEL_HEIGHT,
                 &mut out,
@@ -3867,8 +3987,119 @@ mod tests {
         let comp = super::Compositor::new_sized(&gpu, 320, 180).expect("Compositor::new_sized");
         let (y, uv) = nv12_textures(&gpu.device, 16, 16, |_, _| Y_WHITE);
         let mut out = Vec::new();
-        let err = unsafe { comp.capture_webcam_rgb(&y, &uv, [0.0, 0.0, 1.0, 1.0], 0, 144, &mut out) };
+        let err = unsafe {
+            comp.capture_webcam_rgb(
+                &y,
+                &uv,
+                [0.0, 0.0, 1.0, 1.0],
+                crate::segmentation::ModelInputRect::FULL,
+                0,
+                144,
+                &mut out,
+            )
+        };
         assert!(err.is_err(), "une cible de largeur nulle doit être refusée");
+    }
+
+    /// A portrait picture reaches the model undistorted: its height fills the input and its width
+    /// is centred between black bars, instead of being stretched across all 256 columns.
+    #[test]
+    fn a_portrait_capture_is_pillarboxed_into_the_model_input() {
+        let Ok(gpu) = crate::d3d::Gpu::create(false) else {
+            eprintln!("pas de device Metal — test sauté");
+            return;
+        };
+        let comp = super::Compositor::new_sized(&gpu, 320, 180).expect("Compositor::new_sized");
+        // 32x64: 72 of the 256 input columns wide, from column 92 to 164. Its left half is white
+        // and its right half mid gray, so the bars (black), the two halves and the orientation
+        // can each be told apart.
+        let (y, uv) = nv12_textures(&gpu.device, 32, 64, |col, _| if col < 16 { Y_WHITE } else { 126 });
+        let place = crate::segmentation::model_input_rect(32, 64);
+        assert_eq!(place.w * crate::segmentation::MODEL_WIDTH as f32, 72.0, "the test's own premise");
+
+        let mut out = Vec::new();
+        unsafe {
+            comp.capture_webcam_rgb(
+                &y,
+                &uv,
+                [0.0, 0.0, 1.0, 1.0],
+                place,
+                crate::segmentation::MODEL_WIDTH,
+                crate::segmentation::MODEL_HEIGHT,
+                &mut out,
+            )
+            .expect("capture_webcam_rgb");
+        }
+        let (w, h) = (
+            crate::segmentation::MODEL_WIDTH as usize,
+            crate::segmentation::MODEL_HEIGHT as usize,
+        );
+        assert_eq!(out.len(), w * h * 3);
+        let px = |col: usize, row: usize| -> [u8; 3] {
+            let i = (row * w + col) * 3;
+            [out[i], out[i + 1], out[i + 2]]
+        };
+        let black = |p: [u8; 3]| p.iter().all(|&c| c < 24);
+        let white = |p: [u8; 3]| p.iter().all(|&c| c > 231);
+        let gray = |p: [u8; 3]| p.iter().all(|&c| (60..200).contains(&c));
+        let mid = h / 2;
+
+        // The bars, two columns clear of the picture's edges at 92 and 164.
+        for col in [0, 40, 90] {
+            assert!(black(px(col, mid)), "left bar at column {col}: {:?}", px(col, mid));
+        }
+        for col in [166, 216, w - 1] {
+            assert!(black(px(col, mid)), "right bar at column {col}: {:?}", px(col, mid));
+        }
+        // The picture itself: left half white, right half gray, not mirrored, not shifted.
+        assert!(white(px(94, mid)), "just inside the left edge: {:?}", px(94, mid));
+        assert!(white(px(126, mid)), "just before the middle: {:?}", px(126, mid));
+        assert!(gray(px(130, mid)), "just after the middle: {:?}", px(130, mid));
+        assert!(gray(px(162, mid)), "just inside the right edge: {:?}", px(162, mid));
+        // Its height fills the input.
+        assert!(white(px(110, 1)) && white(px(110, h - 2)), "the picture stops short of the top or bottom");
+    }
+
+    /// The rect is snapped to whole input columns, so the rasteriser has no centre-on-the-edge
+    /// case to decide: the picture covers exactly the columns the rect names, whatever the shape.
+    #[test]
+    fn a_pillarboxed_capture_covers_exactly_the_columns_of_its_rect() {
+        let Ok(gpu) = crate::d3d::Gpu::create(false) else {
+            eprintln!("pas de device Metal — test sauté");
+            return;
+        };
+        let comp = super::Compositor::new_sized(&gpu, 320, 180).expect("Compositor::new_sized");
+        let (w, h) = (
+            crate::segmentation::MODEL_WIDTH as usize,
+            crate::segmentation::MODEL_HEIGHT as usize,
+        );
+        for (fw, fh) in [(32u32, 64u32), (36, 64), (108, 234), (54, 128)] {
+            let (y, uv) = nv12_textures(&gpu.device, fw, fh, |_, _| Y_WHITE);
+            let place = crate::segmentation::model_input_rect(fw, fh);
+            let (first, end) = (
+                (place.x * w as f32).round() as usize,
+                ((place.x + place.w) * w as f32).round() as usize,
+            );
+            let mut out = Vec::new();
+            unsafe {
+                comp.capture_webcam_rgb(
+                    &y,
+                    &uv,
+                    [0.0, 0.0, 1.0, 1.0],
+                    place,
+                    crate::segmentation::MODEL_WIDTH,
+                    crate::segmentation::MODEL_HEIGHT,
+                    &mut out,
+                )
+                .expect("capture_webcam_rgb");
+            }
+            let lit = |col: usize| out[(h / 2 * w + col) * 3] > 231;
+            let dark = |col: usize| out[(h / 2 * w + col) * 3] < 24;
+            assert!(dark(first - 1), "{fw}x{fh}: column {} should be bar", first - 1);
+            assert!(lit(first), "{fw}x{fh}: column {first} should be picture");
+            assert!(lit(end - 1), "{fw}x{fh}: column {} should be picture", end - 1);
+            assert!(dark(end), "{fw}x{fh}: column {end} should be bar");
+        }
     }
 
     #[test]
@@ -4020,6 +4251,141 @@ mod tests {
     }
 
 
+    /// The mask a model would give for a person who fills a picture that was placed at `place` in
+    /// its input: subject inside the rect, background in the bars around it.
+    fn mask_inside(place: crate::segmentation::ModelInputRect) -> Vec<u8> {
+        let (w, h) = (crate::segmentation::MODEL_WIDTH, crate::segmentation::MODEL_HEIGHT);
+        (0..w * h)
+            .map(|i| {
+                let (u, v) = (((i % w) as f32 + 0.5) / w as f32, ((i / w) as f32 + 0.5) / h as f32);
+                let inside = u >= place.x && u < place.x + place.w && v >= place.y && v < place.y + place.h;
+                if inside { 255 } else { 0 }
+            })
+            .collect()
+    }
+
+    /// Draw the camera full frame over a blue clear, cutout mode, with `lookup` in `trail_a`
+    /// (where the frame sits in the model input; zeros = it fills it). Returns the RT's RGBA and
+    /// its width. White where the camera stays, blue where the mask cut it away.
+    fn render_cutout(
+        comp: &super::Compositor,
+        gpu: &crate::d3d::Gpu,
+        y: &metal::Texture,
+        uv: &metal::Texture,
+        lookup: [f32; 4],
+    ) -> (usize, Vec<u8>) {
+        let cmd = gpu.context.new_command_buffer();
+        let enc = comp
+            .begin_pass(
+                cmd,
+                &comp.rt,
+                Some(metal::MTLClearColor::new(0.0, 0.0, 1.0, 1.0)),
+                &comp.pipeline_main,
+            )
+            .expect("begin_pass");
+        {
+            let mask = comp.webcam_mask.borrow();
+            enc.set_fragment_texture(3, Some(&mask.as_ref().expect("masque posé").tex));
+        }
+        let (rw, rh) = (comp.render_w as f32, comp.render_h as f32);
+        unsafe {
+            comp.draw_video(
+                enc,
+                &LayerCB {
+                    dst: [0.0, 0.0, 1.0, 1.0],
+                    src: [0.0, 0.0, 1.0, 1.0],
+                    quad_px: [rw, rh],
+                    mode: 0.0,
+                    color: [0.0, 0.0, 0.0, 1.0],
+                    fx: [1.0, 1.0, 1.0, 0.0],
+                    src_prev: [0.0, 0.0, 1.0, 1.0],
+                    dst_prev: [0.0, 0.0, 1.0, 1.0],
+                    mb: [1.0, 1.0, 1.0, 0.0],
+                    trail_a: lookup,
+                    ..Default::default()
+                },
+                y,
+                uv,
+            );
+        }
+        enc.end_encoding();
+        comp.submit(cmd);
+        let (w, _, rgba) = unsafe { comp.readback_direct().expect("readback_direct") };
+        (w as usize, rgba)
+    }
+
+    /// The mask is read where the frame was PLACED in the model's input, not across all of it. A
+    /// portrait picture occupies the middle 72 of 256 columns; its mask is only ever "subject"
+    /// there, so a lookup that spread the picture over the whole input would cut most of it away.
+    #[test]
+    fn the_mask_is_read_where_the_frame_was_placed_in_the_model_input() {
+        let Ok(gpu) = crate::d3d::Gpu::create(false) else {
+            eprintln!("pas de device Metal — test sauté");
+            return;
+        };
+        let comp = super::Compositor::new_sized(&gpu, 320, 180).expect("Compositor::new_sized");
+        let (mw, mh) = (crate::segmentation::MODEL_WIDTH, crate::segmentation::MODEL_HEIGHT);
+        let place = crate::segmentation::model_input_rect(32, 64);
+        comp.set_webcam_mask(&mask_inside(place), mw, mh).expect("set_webcam_mask");
+        let (y, uv) = nv12_textures(&gpu.device, 32, 64, |_, _| Y_WHITE);
+        let at = |w: usize, rgba: &[u8], col: usize, row: usize| -> [u8; 4] {
+            let i = (row * w + col) * 4;
+            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+        };
+
+        let (w, placed) = render_cutout(&comp, &gpu, &y, &uv, place.lookup_uniform());
+        for col in [w / 8, w / 4, w / 2, 3 * w / 4, 7 * w / 8] {
+            assert_eq!(
+                at(w, &placed, col, 90),
+                [255, 255, 255, 255],
+                "column {col}: the whole portrait picture is subject, none of it may be cut"
+            );
+        }
+
+        // The control, and the shape of the defect: with no placement the lookup runs across the
+        // whole input, and only the middle 28% of the picture finds any subject.
+        let (_, squashed) = render_cutout(&comp, &gpu, &y, &uv, [0.0; 4]);
+        assert_eq!(at(w, &squashed, w / 8, 90), [0, 0, 255, 255], "control: the left side should be cut");
+        assert_eq!(at(w, &squashed, w / 2, 90), [255, 255, 255, 255], "control: the middle stays");
+    }
+
+    /// The frame's own edges stay subject. The bars next to a pillarboxed picture are background,
+    /// and a plain bilinear read at the picture's side edge would borrow half a texel of them: a
+    /// soft fringe on a person who touches the side of the frame. Landscape never saw this, the
+    /// sampler clamps at the input's own edge; the lookup clamps at the placed rect's edge instead.
+    ///
+    /// Several shapes, not one: the clamp is half a texel in from the rect's edge, which is only
+    /// the first and last covered texel's centre when the edge sits on a texel boundary. 32x64 is
+    /// aligned on its own (72 columns); 36x64 (81 columns, 87.5 of margin) and 108x234 (66.46
+    /// columns, 94.77 of margin) were not, and the bars bled into one or both edges.
+    #[test]
+    fn the_side_edges_of_a_pillarboxed_picture_are_not_softened_by_the_bars() {
+        let Ok(gpu) = crate::d3d::Gpu::create(false) else {
+            eprintln!("pas de device Metal — test sauté");
+            return;
+        };
+        let comp = super::Compositor::new_sized(&gpu, 320, 180).expect("Compositor::new_sized");
+        let (mw, mh) = (crate::segmentation::MODEL_WIDTH, crate::segmentation::MODEL_HEIGHT);
+        for (fw, fh) in [(32u32, 64u32), (36, 64), (108, 234), (72, 128), (54, 128)] {
+            let place = crate::segmentation::model_input_rect(fw, fh);
+            comp.set_webcam_mask(&mask_inside(place), mw, mh).expect("set_webcam_mask");
+            let (y, uv) = nv12_textures(&gpu.device, fw, fh, |_, _| Y_WHITE);
+
+            let (w, rgba) = render_cutout(&comp, &gpu, &y, &uv, place.lookup_uniform());
+            let at = |col: usize, row: usize| -> [u8; 4] {
+                let i = (row * w + col) * 4;
+                [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+            };
+            for col in [0, 1, 2, w - 3, w - 2, w - 1] {
+                assert_eq!(
+                    at(col, 90),
+                    [255, 255, 255, 255],
+                    "{fw}x{fh}: column {col} of {w} is faded by the bars"
+                );
+            }
+        }
+    }
+
     // -----------------------------------------------------------------------
     // `compose_frame` de bout en bout
     //
@@ -4098,13 +4464,23 @@ mod tests {
     /// de l'écran, et une ombre noire sur un fond noir ne se voit pas — le contrôle du test
     /// d'ombre passerait alors pour une suppression réussie.
     fn compose_pip(comp: &super::Compositor, effect: &str, shadow: bool) -> Vec<u8> {
+        compose_pip_with(comp, effect, shadow, (64, 64))
+    }
+
+    /// `compose_pip` with a camera of `(width, height)` pixels instead of the square default.
+    fn compose_pip_with(
+        comp: &super::Compositor,
+        effect: &str,
+        shadow: bool,
+        webcam_px: (u32, u32),
+    ) -> Vec<u8> {
         let scene = crate::scene::Scene::from_json(&pip_scene_json(effect)).expect("scene json");
         comp.set_live_params(live_params_from_scene(&scene));
         comp.set_has_webcam(true);
         comp.set_scene(Some(scene));
 
         let screen = FakeFrame::new(128, 128, |_, _| 126);
-        let webcam = FakeFrame::new(64, 64, |_, _| Y_WHITE);
+        let webcam = FakeFrame::new(webcam_px.0, webcam_px.1, |_, _| Y_WHITE);
         let mut cfg = crate::config::Cfg::c8();
         cfg.bg_blur = 0.0;
         cfg.zoom = false;
@@ -4179,6 +4555,26 @@ mod tests {
         );
     }
 
+    /// The wiring: `compose_frame` hands the shader where the camera was placed in the model's
+    /// input. A portrait camera whose subject fills the picture must come out of the cutout whole;
+    /// read across the whole input instead, the mask would keep only the middle of it.
+    #[test]
+    fn a_portrait_camera_is_cut_out_by_the_mask_of_the_picture_the_model_saw() {
+        let Ok(gpu) = crate::d3d::Gpu::create(false) else {
+            eprintln!("pas de device Metal — test sauté");
+            return;
+        };
+        let comp = super::Compositor::new_sized(&gpu, 320, 180).expect("Compositor::new_sized");
+        let whole = camera_pixels(&compose_pip_with(&comp, NO_EFFECT, true, (32, 64)));
+        assert!(whole > 200, "la caméra n'est pas à l'écran, le test ne prouve rien");
+
+        let (mw, mh) = (crate::segmentation::MODEL_WIDTH, crate::segmentation::MODEL_HEIGHT);
+        let place = crate::segmentation::model_input_rect(32, 64);
+        comp.set_webcam_mask(&mask_inside(place), mw, mh).expect("set_webcam_mask");
+        let cut = camera_pixels(&compose_pip_with(&comp, CUTOUT, true, (32, 64)));
+        assert_eq!(cut, whole, "the cutout ate part of a subject that fills the picture");
+    }
+
     /// L'ombre portée du PiP doit disparaître en détourage : une ombre projetée par un
     /// rectangle devenu invisible se lit comme un artefact. Le test le prouve sans jamais
     /// localiser l'ombre — en détourage, `cfg.shadow` ne doit plus rien changer du tout.
@@ -4206,6 +4602,115 @@ mod tests {
             compose_pip(&comp, CUTOUT, false),
             "en détourage, l'ombre est encore dessinée"
         );
+    }
+
+    /// The camera's stroke: red around the bubble when the layout asks for one, none otherwise.
+    #[test]
+    fn the_camera_stroke_is_drawn_around_the_bubble() {
+        let Ok(gpu) = crate::d3d::Gpu::create(false) else {
+            eprintln!("pas de device Metal — test sauté");
+            return;
+        };
+        let comp = super::Compositor::new_sized(&gpu, 320, 180).expect("Compositor::new_sized");
+        let compose = |json: String| -> Vec<u8> {
+            let scene = crate::scene::Scene::from_json(&json).expect("scene json");
+            comp.set_live_params(live_params_from_scene(&scene));
+            comp.set_has_webcam(true);
+            comp.set_scene(Some(scene));
+            let screen = FakeFrame::new(128, 128, |_, _| 126);
+            let webcam = FakeFrame::new(64, 64, |_, _| Y_WHITE);
+            let mut cfg = crate::config::Cfg::c8();
+            cfg.bg_blur = 0.0;
+            cfg.zoom = false;
+            cfg.layout_anim = false;
+            cfg.cursor = false;
+            cfg.mblur_n = 1;
+            cfg.shadow = false;
+            unsafe {
+                comp.compose_frame(screen.as_ptr(), webcam.as_ptr(), 0.0, &cfg)
+                    .expect("compose_frame");
+                comp.readback_direct().expect("readback_direct").2
+            }
+        };
+        let red = |rgba: &[u8]| rgba.chunks_exact(4).filter(|p| p[0] > 200 && p[1] < 60 && p[2] < 60).count();
+        let plain = compose(pip_scene_json(NO_EFFECT));
+        let stroked = compose(pip_scene_json(NO_EFFECT).replace(
+            r#""webcamReactiveZoom":false"#,
+            r##""webcamReactiveZoom":false,"webcamBorderFrac":0.02,"webcamBorderColor":"#ff0000""##,
+        ));
+        assert_eq!(red(&plain), 0, "contrôle : rien de rouge sans contour");
+        assert!(red(&stroked) > 50, "no stroke around the camera ({} red pixels)", red(&stroked));
+        assert_eq!(
+            camera_pixels(&plain),
+            camera_pixels(&stroked),
+            "the stroke must go around the camera, not over it"
+        );
+    }
+
+    /// A graphic behind the speaker: a red image over the whole frame, `behind`, with a mask that
+    /// keeps half of the camera. The person half must come back over the red, the rest of the
+    /// camera stays under it. The control: the same image not behind covers the camera whole.
+    #[test]
+    fn a_graphic_behind_the_speaker_is_drawn_under_the_person() {
+        let Ok(gpu) = crate::d3d::Gpu::create(false) else {
+            eprintln!("pas de device Metal — test sauté");
+            return;
+        };
+        let comp = super::Compositor::new_sized(&gpu, 320, 180).expect("Compositor::new_sized");
+        let whole = camera_pixels(&compose_pip(&comp, NO_EFFECT, true));
+        assert!(whole > 200, "la caméra n'est pas à l'écran, le test ne prouve rien");
+
+        // 16x9, so the image fills the 16:9 frame instead of a square in its middle.
+        const RED_PNG: [u8; 79] = [
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 16, 0, 0, 0, 9, 8,
+            6, 0, 0, 0, 59, 42, 172, 50, 0, 0, 0, 22, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192,
+            240, 159, 18, 204, 48, 106, 192, 168, 1, 64, 12, 0, 220, 98, 30, 240, 165, 158, 136, 252,
+            0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ];
+        let png = std::env::temp_dir().join(format!("behind-red-{}.png", std::process::id()));
+        std::fs::write(&png, RED_PNG).expect("png");
+        let (mw, mh) = (crate::segmentation::MODEL_WIDTH, crate::segmentation::MODEL_HEIGHT);
+        comp.set_webcam_mask(&half_mask(mw, mh), mw, mh).expect("set_webcam_mask");
+        const MATTE: &str = r#"{"mode":"matte","blurIntensity":0,"background":null,"modelPath":null}"#;
+        let compose = |behind: bool| -> Vec<u8> {
+            let image = format!(
+                r##"[{{"id":"g","startSec":0,"endSec":10,"kind":"image","space":"frame","x":0,"y":0,
+                      "w":1,"h":1,"zIndex":1,"imagePath":"{}","behind":{behind}}}]"##,
+                png.display()
+            );
+            let json = pip_scene_json(MATTE)
+                .replace(r#""annotations":[]"#, &format!(r#""annotations":{image}"#));
+            let scene = crate::scene::Scene::from_json(&json).expect("scene json");
+            comp.set_live_params(live_params_from_scene(&scene));
+            comp.set_has_webcam(true);
+            comp.set_scene(Some(scene));
+            let screen = FakeFrame::new(128, 128, |_, _| 126);
+            let webcam = FakeFrame::new(64, 64, |_, _| Y_WHITE);
+            let mut cfg = crate::config::Cfg::c8();
+            cfg.bg_blur = 0.0;
+            cfg.zoom = false;
+            cfg.layout_anim = false;
+            cfg.cursor = false;
+            cfg.mblur_n = 1;
+            unsafe {
+                comp.compose_frame(screen.as_ptr(), webcam.as_ptr(), 0.0, &cfg)
+                    .expect("compose_frame");
+                comp.readback_direct().expect("readback_direct").2
+            }
+        };
+        let red = |rgba: &[u8]| rgba.chunks_exact(4).filter(|p| p[0] > 200 && p[1] < 60 && p[2] < 60).count();
+
+        let over = compose(false);
+        assert_eq!(camera_pixels(&over), 0, "contrôle : l'image par-dessus doit couvrir la caméra");
+        let under = compose(true);
+        let kept = camera_pixels(&under);
+        let expected = whole as f32 / 2.0;
+        assert!(
+            (kept as f32 - expected).abs() < expected * 0.15,
+            "derrière : {kept} pixels de la personne pour ~{expected:.0} attendus (entier : {whole})"
+        );
+        assert!(red(&under) > red(&over) / 2, "the graphic itself is gone");
+        let _ = std::fs::remove_file(&png);
     }
 
     /// Compose a `kind: "pip"` annotation over a screen whose top-right quarter is light gray
@@ -5541,6 +6046,49 @@ mod tests {
         assert_eq!(count(&text, [255, 255, 255]), 0, "la flèche est passée par l'effet `text`");
         assert_eq!(count(&text, [0, 255, 0]), arrow_px, "et elle seule est verte");
         assert_eq!([text[0], text[1], text[2]], [255, 0, 0], "l'image dessous est intacte");
+    }
+
+    /// A text with `blend: "difference"` inverts what is behind it; without it, it is plain white.
+    /// The word sits in the left margin (x 0 to 0.2), where the red background shows: the screen
+    /// (grey here) covers the middle of the frame, and grey inverts to grey.
+    #[test]
+    fn a_difference_text_inverts_what_is_behind_it() {
+        let Ok(gpu) = crate::d3d::Gpu::create(false) else {
+            eprintln!("pas de device Metal — test sauté");
+            return;
+        };
+        let word = |blend: Option<&str>| {
+            let mut text = serde_json::json!({
+                "content": "W", "color": "#ffffff", "backgroundColor": "transparent",
+                "fontSizeRel": 0.5, "fontFamily": "Helvetica", "fontWeight": "bold",
+                "fontStyle": "normal", "textDecoration": "none", "textAlign": "center",
+            });
+            if let Some(b) = blend {
+                text["blend"] = serde_json::json!(b);
+            }
+            serde_json::json!([{
+                "id": "t", "startSec": 0.0, "endSec": 10.0, "kind": "text", "space": "frame",
+                "x": 0.0, "y": 0.2, "w": 0.2, "h": 0.6, "zIndex": 0, "text": text,
+            }])
+        };
+        let rgba_with = |blend: Option<&str>| {
+            let comp = super::Compositor::new_sized(&gpu, 320, 180).expect("compositeur");
+            comp.set_scene(Some(shader_fx_scene_with(serde_json::json!([]), word(blend))));
+            compose_fx_at(&comp, 2.0)
+        };
+        let near = |p: &[u8], rgb: [u8; 3]| (0..3).all(|i| (p[i] as i32 - rgb[i] as i32).abs() <= 3);
+        let count = |rgba: &[u8], rgb: [u8; 3]| rgba.chunks_exact(4).filter(|p| near(p, rgb)).count();
+
+        let inverted = rgba_with(Some("difference"));
+        let cyan = count(&inverted, [0, 255, 255]);
+        assert!(cyan > 300, "the word turns the red behind it cyan: {cyan} px");
+        assert_eq!([inverted[0], inverted[1], inverted[2]], [255, 0, 0], "the corner stays red");
+        assert_eq!(count(&inverted, [255, 255, 255]), 0, "no pixel is plain white");
+
+        let plain = rgba_with(None);
+        let white = count(&plain, [255, 255, 255]);
+        assert!(white > 300, "without blend the word is white: {white} px");
+        assert_eq!(count(&plain, [0, 255, 255]), 0, "and nothing is cyan");
     }
 
     /// Calibre les paliers de coût : le surcoût par frame d'un effet qui lit `frame()` N fois,

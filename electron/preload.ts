@@ -20,6 +20,7 @@ import {
 } from "../src/native/contracts";
 import type { RecordingPrefs } from "./ipc/handlers";
 import type { PackageProgress } from "./package/buildPackage";
+import type { WhisperSize } from "./stt/modelManager";
 import type {
 	SttStatusEvent,
 	SttTranscribeRequest,
@@ -448,16 +449,24 @@ contextBridge.exposeInMainWorld("electronAPI", {
 	/** Whether Claude Code is on this Mac and signed in: the chat runs on that plan. */
 	claudeStatus: () => ipcRenderer.invoke("claude-status"),
 	claudeSignIn: () => ipcRenderer.invoke("claude-sign-in"),
-	/** The eye line of a take, or null. */
-	findFace: (filePath: string, durationSec: number) => {
-		return ipcRenderer.invoke("find-face", filePath, durationSec);
+	aiWorkspaceStatus: () => ipcRenderer.invoke("ai-workspace-status"),
+	aiWorkspaceWrite: () => ipcRenderer.invoke("ai-workspace-write"),
+	aiWorkspaceOpen: () => ipcRenderer.invoke("ai-workspace-open"),
+	/** The eye line of a take, or null. `rotation`: the user's quarter turns of the file, so it looks at the upright picture. */
+	findFace: (filePath: string, durationSec: number, rotation?: 0 | 90 | 180 | 270) => {
+		return ipcRenderer.invoke("find-face", filePath, durationSec, rotation);
 	},
 	/**
 	 * Where the face is over a camera picture: points with `t` in the take's seconds (the file's
 	 * seconds plus `offsetSec`). Null: none found. Undefined: could not look. "busy": a take is recording, ask again later.
 	 */
-	findFaceTrack: (filePath: string, durationSec: number, offsetSec?: number) => {
-		return ipcRenderer.invoke("find-face-track", filePath, durationSec, offsetSec);
+	findFaceTrack: (
+		filePath: string,
+		durationSec: number,
+		offsetSec?: number,
+		rotation?: 0 | 90 | 180 | 270,
+	) => {
+		return ipcRenderer.invoke("find-face-track", filePath, durationSec, offsetSec, rotation);
 	},
 	/** What is said in each stretch of a take, each heard on its own. */
 	hearTalkingHead: (
@@ -468,8 +477,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
 		return ipcRenderer.invoke("hear-talking-head", filePath, spans, options);
 	},
 	/** A talking head's loudness and eye line. See electron/media/talkingHead.ts. */
-	analyseTalkingHead: (filePath: string, durationSec: number) => {
-		return ipcRenderer.invoke("analyse-talking-head", filePath, durationSec);
+	analyseTalkingHead: (filePath: string, durationSec: number, rotation?: 0 | 90 | 180 | 270) => {
+		return ipcRenderer.invoke("analyse-talking-head", filePath, durationSec, rotation);
 	},
 	readFileChunk: (filePath: string, offset: number, length: number) => {
 		return ipcRenderer.invoke("read-file-chunk", filePath, offset, length);
@@ -571,6 +580,9 @@ contextBridge.exposeInMainWorld("electronAPI", {
 		ipcRenderer.on("resolve-export-enabled-changed", listener);
 		return () => ipcRenderer.removeListener("resolve-export-enabled-changed", listener);
 	},
+	// The Whisper model the next transcription loads: "small", or "medium" for better Greek.
+	getTranscriptionModel: () => ipcRenderer.invoke("get-transcription-model"),
+	setTranscriptionModel: (size: WhisperSize) => ipcRenderer.invoke("set-transcription-model", size),
 	// The Edit menu's Undo/Redo. On macOS this is the ONLY way Cmd+Z reaches the
 	// renderer: AppKit matches the menu's key equivalent before the key event is
 	// delivered to the web contents, so the document-level keydown handler never

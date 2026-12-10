@@ -37,6 +37,7 @@ pub mod export_control;
 pub mod export_probe;
 pub mod ffi;
 pub mod frame_geometry;
+pub mod frame_rotation;
 pub mod alpha_export;
 pub mod gif_export;
 pub mod regions;

@@ -16,6 +16,8 @@ import {
 	prepareWav,
 	probeAudioFrames,
 	probeFrameTiming,
+	rotationFilters,
+	videoFilterChain,
 } from "./media";
 
 // The binary is untracked: a worktree falls back to the main checkout three levels up
@@ -28,6 +30,43 @@ const FFMPEG =
 	].find((c) => c && existsSync(c)) ?? "";
 const run = promisify(execFile);
 const d = FFMPEG ? describe : describe.skip;
+
+describe("rotationFilters", () => {
+	it("turns clockwise: 90 is transpose=1, 180 is two of them, 270 is transpose=2", () => {
+		expect(rotationFilters(0)).toEqual([]);
+		expect(rotationFilters(undefined)).toEqual([]);
+		expect(rotationFilters(90)).toEqual(["transpose=1"]);
+		expect(rotationFilters(180)).toEqual(["transpose=1", "transpose=1"]);
+		expect(rotationFilters(270)).toEqual(["transpose=2"]);
+	});
+});
+
+describe("videoFilterChain", () => {
+	it("has no transpose without a rotation, and the grid first", () => {
+		for (const rotation of [undefined, 0] as const) {
+			const chain = videoFilterChain({ speed: 1, rotation });
+			expect(chain).toEqual(["fps=30:start_time=0"]);
+			expect(chain.join(",")).not.toContain("transpose");
+		}
+	});
+
+	it("starts the chain with the turn, before the 30 fps grid and the cut", () => {
+		expect(videoFilterChain({ speed: 1, rotation: 90 })).toEqual([
+			"transpose=1",
+			"fps=30:start_time=0",
+		]);
+		expect(videoFilterChain({ speed: 1, rotation: 180 }).slice(0, 3)).toEqual([
+			"transpose=1",
+			"transpose=1",
+			"fps=30:start_time=0",
+		]);
+		const piece = videoFilterChain({ speed: 2, startSec: 1, endSec: 3, frames: 30, rotation: 270 });
+		expect(piece[0]).toBe("transpose=2");
+		expect(piece[1]).toBe("fps=30:start_time=0");
+		expect(piece.some((f) => f.startsWith("trim="))).toBe(true);
+		expect(piece.some((f) => f.startsWith("tpad="))).toBe(true);
+	});
+});
 
 async function ff(args: string[]): Promise<Buffer> {
 	const { stdout } = await run(FFMPEG, ["-hide_banner", "-loglevel", "error", ...args], {
@@ -100,6 +139,20 @@ d("resolve-export media", () => {
 	afterAll(async () => {
 		await rm(dir, { recursive: true, force: true });
 	});
+
+	/** "WxH" of the first video stream, as ffmpeg reports it. */
+	async function videoSize(file: string): Promise<string> {
+		const { stderr } = await run(
+			FFMPEG,
+			["-hide_banner", "-i", file, "-t", "0", "-f", "null", "-"],
+			{
+				encoding: "utf8",
+			},
+		).catch((e: { stderr: string }) => ({ stderr: e.stderr }));
+		const m = /Video:.*?, (\d+)x(\d+)/.exec(stderr);
+		if (!m) throw new Error(`no video size in: ${stderr}`);
+		return `${m[1]}x${m[2]}`;
+	}
 
 	/** A small gray rendering of decode-order frame n, for comparing pictures. */
 	async function frameAt(file: string, n: number): Promise<Buffer> {
@@ -277,6 +330,36 @@ d("resolve-export media", () => {
 		expect(r.cloned).toBe(true);
 		expect(statSync(p("cfr-out.mkv")).size).toBe(statSync(p("cfr.mkv")).size);
 	});
+
+	it("never clones a turned video: it is re-encoded upright, whatever the clone rules say", async () => {
+		// cfr.mkv is a 30 fps CFR file that is cloned when not turned (see above).
+		expect((await prepareVideo(FFMPEG, p("cfr.mkv"), p("plain.mkv"), { speed: 1 })).cloned).toBe(
+			true,
+		);
+		for (const [rotation, sides] of [
+			[90, "240x320"],
+			[180, "320x240"],
+			[270, "240x320"],
+		] as const) {
+			const out = p(`turned-${rotation}.mov`);
+			const r = await prepareVideo(FFMPEG, p("cfr.mkv"), out, { speed: 1, rotation });
+			expect(r.cloned).toBe(false);
+			expect(await videoSize(out)).toBe(sides);
+		}
+		// 0 keeps the shortcut.
+		const zero = await prepareVideo(FFMPEG, p("cfr.mkv"), p("zero.mkv"), { speed: 1, rotation: 0 });
+		expect(zero.cloned).toBe(true);
+	}, 120_000);
+
+	it("turns only by the user rotation: a container rotation tag is applied by ffmpeg itself", async () => {
+		// 320x240 pixels tagged "rotation of 90": ffmpeg's autorotate shows it 240x320 upright. A user
+		// turn of 90 then takes that upright picture to 320x240, so the tag is not turned twice.
+		await ff(["-display_rotation", "90", "-i", p("cfr.mkv"), "-c", "copy", "-y", p("tagged.mp4")]);
+		const out = p("tagged-out.mov");
+		const r = await prepareVideo(FFMPEG, p("tagged.mp4"), out, { speed: 1, rotation: 90 });
+		expect(r.cloned).toBe(false);
+		expect(await videoSize(out)).toBe("320x240");
+	}, 60_000);
 
 	it("turns a VFR video into CFR 30 with duration x 30 frames", async () => {
 		const r = await prepareVideo(FFMPEG, p("vfr.mkv"), p("vfr-out.mov"), { speed: 1 });

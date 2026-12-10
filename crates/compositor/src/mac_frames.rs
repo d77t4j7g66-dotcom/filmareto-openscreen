@@ -110,6 +110,17 @@ extern "C" {
 /// laisse `present.width/height` aux dimensions visibles — c'est le même écart
 /// texture/visible que produit l'alignement macrobloc de D3D11VA (1080 → 1088).
 unsafe fn create_nv12_pixel_buffer(w: usize, h: usize) -> Result<CVPixelBufferRef> {
+    create_pixel_buffer(w, h, K_CV_PIXEL_FORMAT_TYPE_420_Y_P_C_B_CR_8_BI_PLANAR_VIDEO_RANGE)
+}
+
+/// Crée un `CVPixelBufferRef` IOSurface-backed et compatible Metal de `(w, h)` au format CoreVideo
+/// `pixel_format` (NV12 ci-dessus, ou le format d'une frame à tourner, 10 bits compris :
+/// `frame_rotation`).
+pub(crate) unsafe fn create_pixel_buffer(
+    w: usize,
+    h: usize,
+    pixel_format: u32,
+) -> Result<CVPixelBufferRef> {
     // `{ IOSurfaceProperties: {}, MetalCompatibility: true }` — un dictionnaire
     // IOSurface vide suffit à demander le backing, `MetalCompatibility` fait valider
     // par CoreVideo que le résultat est utilisable depuis Metal.
@@ -130,15 +141,15 @@ unsafe fn create_nv12_pixel_buffer(w: usize, h: usize) -> Result<CVPixelBufferRe
         ptr::null(), // default allocator
         w,
         h,
-        K_CV_PIXEL_FORMAT_TYPE_420_Y_P_C_B_CR_8_BI_PLANAR_VIDEO_RANGE,
+        pixel_format,
         attributes.as_concrete_TypeRef() as *const std::ffi::c_void,
         &mut pixel_buffer,
     );
     if status != 0 {
-        bail!("CVPixelBufferCreate NV12 {w}x{h} a échoué avec CVReturn={status}");
+        bail!("CVPixelBufferCreate {pixel_format:#x} {w}x{h} a échoué avec CVReturn={status}");
     }
     if pixel_buffer.is_null() {
-        bail!("CVPixelBufferCreate NV12 {w}x{h} a renvoyé un pointeur nul");
+        bail!("CVPixelBufferCreate {pixel_format:#x} {w}x{h} a renvoyé un pointeur nul");
     }
     Ok(CVPixelBufferRef(ptr::NonNull::new_unchecked(pixel_buffer)))
 }

@@ -33,6 +33,87 @@ use std::time::{Duration, Instant};
 pub const MODEL_WIDTH: u32 = 256;
 pub const MODEL_HEIGHT: u32 = 144;
 
+/// The fewest input columns a placed picture may take, however thin the frame. Below one column the
+/// rect would be narrower than a texel and the shader's clamp (half a texel in from each edge)
+/// would have its minimum above its maximum.
+const MIN_PICTURE_COLUMNS: f64 = 4.0;
+
+/// Where a camera frame sits inside the 256x144 model input, as fractions of that input (origin
+/// top-left, y down: the convention of `LayerCB::dst`).
+///
+/// The numbers live here and nowhere else. The capture draws the frame into this rect, and the
+/// shader's mask lookup (`mask_uv` in `ps_main`) is handed the same four values through
+/// `LayerCB::trail_a`, so the picture the model saw and the place its mask is read from cannot
+/// drift apart.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ModelInputRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl ModelInputRect {
+    /// The frame fills the whole input, as it always did.
+    pub const FULL: ModelInputRect = ModelInputRect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 };
+
+    /// `[x, y, w, h]`, the layout of `LayerCB::dst` (capture) and `LayerCB::trail_a` (lookup).
+    pub fn as_array(self) -> [f32; 4] {
+        [self.x, self.y, self.w, self.h]
+    }
+
+    /// What the shader's lookup is handed (`LayerCB::trail_a`): the rect, or all zeros when the
+    /// frame fills the input. Zeros make `ps_main` take the exact expression it always had for
+    /// landscape, so those pictures never pass through the new maths at all.
+    pub fn lookup_uniform(self) -> [f32; 4] {
+        if self == Self::FULL {
+            [0.0; 4]
+        } else {
+            self.as_array()
+        }
+    }
+
+    /// Where a point of the frame (0..1 on both axes) lands in the model input, which is also
+    /// where its mask value is read. `ps_main` repeats exactly this line (and then clamps the
+    /// result half a mask texel inside the rect, which a point-sized test cannot see); the tests
+    /// pin the line here.
+    pub fn mask_uv(self, frame_uv: [f32; 2]) -> [f32; 2] {
+        [self.x + frame_uv[0] * self.w, self.y + frame_uv[1] * self.h]
+    }
+}
+
+/// Where a `frame_w` x `frame_h` camera frame goes inside the model input.
+///
+/// A picture taller than wide keeps its shape: its height fills the input and the width it earns
+/// is centred, pillarboxed in black (what MediaPipe's own pipeline pads with). Squashed to 16:9 a
+/// 1080x1920 frame reached the model about 3.2x too wide, and the mask it gave back was poor.
+///
+/// The width is snapped to a whole, even number of input columns, so that the picture's two edges
+/// sit on texel boundaries with the same whole margin each side. 1080x1920 wants 81 columns, which
+/// would leave 87.5 of margin: both edges in the middle of a texel, where the rasteriser's
+/// centre-in-the-rect rule picks one texel more on one side, and where the lookup's half-texel
+/// clamp lets the bars bleed into the picture. The price is under one column of aspect (82 for 81,
+/// 1.2%), which the model does not see. Never fewer than `MIN_PICTURE_COLUMNS`.
+///
+/// Every other picture, 16:9 or not, keeps the full-frame mapping it always had: it fills the input
+/// and is squashed if it must. That is deliberate and bit-identical, not an oversight; fitting a 4:3
+/// camera too would change the mask of every one of them, which this change has no reason to do.
+pub fn model_input_rect(frame_w: u32, frame_h: u32) -> ModelInputRect {
+    if frame_w == 0 || frame_h <= frame_w {
+        return ModelInputRect::FULL;
+    }
+    let wanted = MODEL_HEIGHT as f64 * frame_w as f64 / frame_h as f64;
+    // Even, so (256 - columns) / 2 is whole. All of x, w below are then exact in binary.
+    let columns = ((wanted / 2.0).round() * 2.0).max(MIN_PICTURE_COLUMNS);
+    let margin = (MODEL_WIDTH as f64 - columns) / 2.0;
+    ModelInputRect {
+        x: (margin / MODEL_WIDTH as f64) as f32,
+        y: 0.0,
+        w: (columns / MODEL_WIDTH as f64) as f32,
+        h: 1.0,
+    }
+}
+
 /// Deux threads intra-op. Voir la note du module : le défaut prend toute la machine.
 const INTRA_OP_THREADS: usize = 2;
 
@@ -168,6 +249,122 @@ mod tests {
     fn vendored_model() -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../public/mediapipe/selfie_segmentation/selfie_segmentation_landscape.onnx")
+    }
+
+    /// Model-input pixels per frame pixel, along each axis, for a frame placed in `r`.
+    fn scales(r: ModelInputRect, frame_w: u32, frame_h: u32) -> (f64, f64) {
+        (
+            r.w as f64 * MODEL_WIDTH as f64 / frame_w as f64,
+            r.h as f64 * MODEL_HEIGHT as f64 / frame_h as f64,
+        )
+    }
+
+    #[test]
+    fn a_16_by_9_frame_fills_the_model_input_exactly_as_before() {
+        assert_eq!(model_input_rect(1920, 1080), ModelInputRect::FULL);
+        assert_eq!(model_input_rect(1280, 720), ModelInputRect::FULL);
+        assert_eq!(ModelInputRect::FULL.as_array(), [0.0, 0.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn every_landscape_shape_keeps_the_full_frame_mapping() {
+        // The model sees these squashed to 16:9 today. Changing that would change the output of
+        // every landscape camera, so only a picture taller than wide leaves the old mapping.
+        for (w, h) in [(1280, 960), (640, 480), (1440, 900), (2560, 1080), (1080, 1080), (1920, 1)] {
+            assert_eq!(model_input_rect(w, h), ModelInputRect::FULL, "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn a_portrait_frame_is_centred_with_equal_margins_and_is_not_squashed() {
+        let r = model_input_rect(1080, 1920);
+        // 144 rows hold 1920 frame rows, so 1080 frame columns want 81 of the 256 input columns:
+        // 87.5 columns of margin each side, both edges in the middle of a texel. The picture takes
+        // 82 columns instead (87 of margin each side), 1.2% wider, so that its edges sit on texel
+        // boundaries. All of these numbers are exact in binary.
+        assert_eq!(r, ModelInputRect { x: 87.0 / 256.0, y: 0.0, w: 82.0 / 256.0, h: 1.0 });
+        assert_eq!(r.x, 1.0 - (r.x + r.w), "equal margins left and right");
+        let (sx, sy) = scales(r, 1080, 1920);
+        assert!((sx - sy).abs() < sy * 0.013, "scale_x {sx} vs scale_y {sy}: more than one column off");
+    }
+
+    #[test]
+    fn any_portrait_shape_is_centred_undistorted_and_inside_the_input() {
+        for (w, h) in [(720, 1280), (1080, 1350), (480, 640), (1080, 1919), (9, 4000), (1079, 1080)] {
+            let r = model_input_rect(w, h);
+            // Undistorted to within one model column: the width is snapped to whole columns.
+            let exact = (MODEL_HEIGHT as f64 * w as f64 / h as f64).max(MIN_PICTURE_COLUMNS);
+            let got = r.w as f64 * MODEL_WIDTH as f64;
+            assert!((got - exact).abs() <= 1.0, "{w}x{h}: {got} columns for {exact}");
+            assert_eq!((r.y, r.h), (0.0, 1.0), "{w}x{h}: the height still fills the input");
+            assert!(r.w > 0.0 && r.w < 1.0, "{w}x{h}: width {}", r.w);
+            assert_eq!(r.x, 1.0 - r.x - r.w, "{w}x{h}: margins differ");
+        }
+    }
+
+    /// The lookup clamps half a mask texel inside the rect and the rasteriser covers the texels
+    /// whose centre is inside it, so both only agree when the rect's edges sit on texel
+    /// boundaries. 1080x1920 wants 87.5 columns of margin, 1080x2340 wants 94.77: unsnapped, the
+    /// bars bled into the picture's edge columns.
+    #[test]
+    fn the_placed_picture_sits_on_whole_model_columns() {
+        for (w, h) in [
+            (36, 64), (108, 234), (1080, 1920), (720, 1280), (1080, 2340), (1080, 1350),
+            (480, 640), (1080, 1919), (1079, 1080), (9, 4000),
+        ] {
+            let r = model_input_rect(w, h);
+            let (x, right) = (r.x as f64 * MODEL_WIDTH as f64, (r.x + r.w) as f64 * MODEL_WIDTH as f64);
+            assert_eq!(x, x.round(), "{w}x{h}: left edge at column {x}");
+            assert_eq!(right, right.round(), "{w}x{h}: right edge at column {right}");
+        }
+    }
+
+    /// Thinner than one model column the rect would be narrower than a texel and the shader's
+    /// clamp would have its minimum above its maximum. A frame that thin is not a camera, but it
+    /// must not hand the GPU an undefined clamp.
+    #[test]
+    fn a_very_thin_frame_still_gets_a_few_columns() {
+        for (w, h) in [(9, 4000), (1, 100_000), (1, 2)] {
+            let r = model_input_rect(w, h);
+            let columns = r.w as f64 * MODEL_WIDTH as f64;
+            assert!(columns >= MIN_PICTURE_COLUMNS, "{w}x{h}: {columns} columns");
+            assert_eq!(r.x, 1.0 - r.x - r.w, "{w}x{h}: margins differ");
+        }
+    }
+
+    #[test]
+    fn the_mask_lookup_of_the_frame_centre_is_the_input_centre_for_both_shapes() {
+        for (w, h) in [(1920, 1080), (1080, 1920)] {
+            assert_eq!(model_input_rect(w, h).mask_uv([0.5, 0.5]), [0.5, 0.5], "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn the_mask_lookup_maps_the_frame_corners_onto_the_placed_rect() {
+        let r = model_input_rect(1080, 1920);
+        assert_eq!(r.mask_uv([0.0, 0.0]), [r.x, 0.0]);
+        assert_eq!(r.mask_uv([1.0, 1.0]), [r.x + r.w, 1.0]);
+        // A landscape frame's corners are the input's: the lookup is the identity, bit for bit.
+        let full = model_input_rect(1920, 1080);
+        for uv in [[0.0, 0.0], [0.3, 0.7], [1.0, 1.0]] {
+            assert_eq!(full.mask_uv(uv), uv);
+        }
+    }
+
+    #[test]
+    fn the_shader_is_told_nothing_for_a_frame_that_fills_the_input() {
+        assert_eq!(model_input_rect(1920, 1080).lookup_uniform(), [0.0; 4]);
+        assert_eq!(model_input_rect(640, 480).lookup_uniform(), [0.0; 4]);
+        let r = model_input_rect(1080, 1920);
+        assert_eq!(r.lookup_uniform(), r.as_array());
+        assert!(r.lookup_uniform()[2] > 0.0, "the shader tells the two cases apart by the width");
+    }
+
+    #[test]
+    fn a_frame_without_size_falls_back_to_the_full_mapping() {
+        assert_eq!(model_input_rect(0, 1920), ModelInputRect::FULL);
+        assert_eq!(model_input_rect(1080, 0), ModelInputRect::FULL);
+        assert_eq!(model_input_rect(0, 0), ModelInputRect::FULL);
     }
 
     #[test]

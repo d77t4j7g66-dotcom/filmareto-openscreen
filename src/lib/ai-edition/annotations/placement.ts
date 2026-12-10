@@ -16,6 +16,8 @@ import type { AxcutAnnotationRegion } from "@/lib/ai-edition/schema";
 import { clampToBound } from "@/lib/projectDefaults";
 import { resolveTextFontFamily } from "@/lib/textFonts";
 import { ANNOTATION_REFERENCE_HEIGHT } from "../annotationScale";
+import { lookArrowStyle, lookPipStyle } from "../looks/graphicsStyle";
+import type { Look } from "../looks/model";
 
 type Region = AxcutAnnotationRegion;
 type Geometry = Pick<Region, "position" | "size">;
@@ -35,6 +37,13 @@ interface PctRect {
 	width: number;
 	height: number;
 }
+
+/** What the arrow tool creates (`figureDataSchema`'s defaults). */
+export const DEFAULT_ARROW_DATA = {
+	arrowDirection: "right",
+	color: "#34B27B",
+	strokeWidth: 4,
+} as const;
 
 /** Taille d'une image, d'une flèche ou d'un flou neufs, en % de leur boîte de référence. */
 export const DEFAULT_ANNOTATION_BOX = { width: 30, height: 20 } as const;
@@ -193,12 +202,20 @@ export function fitTextBox(
 	measure: MeasureText = measureTextBlock,
 ): Geometry {
 	const size = region.style.fontSize;
+	// La plaque d'un titre de look porte son propre débord ; sans elle, celui d'avant.
+	const plate = (
+		region.style.fx as { linePlate?: { padXEm?: number; padYEm?: number } } | undefined
+	)?.linePlate;
+	// Persisted data: a non-finite number falls back, a runaway one is held to 0..2 em.
+	const padOf = (value: unknown, fallback: number) =>
+		typeof value === "number" && Number.isFinite(value) ? clamp(value, 0, 2) : fallback;
+	const padXEm = padOf(plate?.padXEm, PLATE_PAD_X_EM);
+	const padYEm = padOf(plate?.padYEm, PLATE_PAD_Y_EM);
 	// Le même texte que celui que la scène envoie au compositeur (`sceneDescription.ts`).
 	const block = measure(region.content || region.textContent || "", region.style);
 	const widthPx =
-		Math.max(block.width, MIN_TEXT_WIDTH_EM * size) +
-		(2 * PLATE_PAD_X_EM + MEASURE_SLACK_EM) * size;
-	const heightPx = block.height + (2 * PLATE_PAD_Y_EM + MEASURE_SLACK_EM / 2) * size;
+		Math.max(block.width, MIN_TEXT_WIDTH_EM * size) + (2 * padXEm + MEASURE_SLACK_EM) * size;
+	const heightPx = block.height + (2 * padYEm + MEASURE_SLACK_EM / 2) * size;
 	const aspect = frameAspect > 0 ? frameAspect : 16 / 9;
 	return around(
 		centerOf(rectOf(region)),
@@ -252,7 +269,13 @@ export function fitTextInFrame<T extends Region>(
 export function convertAnnotationKind(
 	region: Region,
 	next: Region["type"],
-	context: { footage: FrameRect | null; frameAspect: number; measure?: MeasureText },
+	context: {
+		footage: FrameRect | null;
+		frameAspect: number;
+		measure?: MeasureText;
+		/** The project's look: a new PiP or arrow takes its dress. A blur never does. */
+		look?: Look | null;
+	},
 ): Partial<Region> {
 	if (region.type === next) return {};
 	const parked: Partial<Region> =
@@ -273,7 +296,24 @@ export function convertAnnotationKind(
 		...parked,
 		type: next,
 		content: restored,
-		...(next === "pip" ? { pipData: region.pipData ?? DEFAULT_PIP_DATA } : {}),
+		...(next === "pip"
+			? {
+					pipData:
+						region.pipData ??
+						(context.look
+							? { ...DEFAULT_PIP_DATA, ...lookPipStyle(context.look) }
+							: DEFAULT_PIP_DATA),
+				}
+			: {}),
+		// Only on a project with a look; data parked by a round trip is kept as it is.
+		...(next === "figure" && context.look
+			? {
+					figureData: region.figureData ?? {
+						...DEFAULT_ARROW_DATA,
+						...lookArrowStyle(context.look),
+					},
+				}
+			: {}),
 	};
 
 	const { footage } = context;

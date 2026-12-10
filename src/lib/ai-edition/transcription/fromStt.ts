@@ -16,7 +16,12 @@ export function segmentsFromStt(
 	const words = response.wordSegments ?? [];
 	if (words.length > 0) {
 		return {
-			segments: words.map((w) => ({ startSec: w.startSec, endSec: w.endSec, text: w.word })),
+			segments: words.map((w) => ({
+				startSec: w.startSec,
+				endSec: w.endSec,
+				text: w.word,
+				...(typeof w.confidence === "number" ? { confidence: w.confidence } : {}),
+			})),
 			granularity: "word",
 		};
 	}
@@ -32,7 +37,9 @@ export function segmentsFromStt(
 
 /**
  * Timed segments as an asset's transcript: each segment's tokens become its words,
- * spread evenly over its span.
+ * spread evenly over its span. A segment that is one token keeps the engine's confidence in it
+ * (clamped to 0..1: the schema refuses the whole project for a value outside it); the words of a
+ * longer segment have none, since it describes the phrase, not each of them.
  *
  * `language` is what the engine settled on, or failing that what was asked for, then
  * "auto" (very rare: usually a run with no audio).
@@ -54,6 +61,10 @@ export function transcriptFromSegments(
 		// project unreadable (see `raiseInvertedTranscriptEnds`, which repairs old files).
 		const segEndSec = Math.max(seg.endSec, seg.startSec);
 		const wordDuration = (segEndSec - seg.startSec) / tokens.length;
+		const confidence =
+			tokens.length === 1 && typeof seg.confidence === "number" && Number.isFinite(seg.confidence)
+				? Math.min(1, Math.max(0, seg.confidence))
+				: undefined;
 		for (let w = 0; w < tokens.length; w++) {
 			const wordId = `word_${words.length + 1}`;
 			const startSec = seg.startSec + w * wordDuration;
@@ -63,6 +74,7 @@ export function transcriptFromSegments(
 				startSec,
 				endSec: startSec + wordDuration,
 				text: tokens[w],
+				...(confidence !== undefined ? { confidence } : {}),
 			});
 			wordIds.push(wordId);
 		}

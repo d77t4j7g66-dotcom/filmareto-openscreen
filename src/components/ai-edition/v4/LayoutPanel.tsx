@@ -298,21 +298,22 @@ function LayoutGrid({ tl, onSeek }: { tl: Timeline; onSeek: (sec: number) => voi
 }
 
 /** The motion graphics, each shown as itself. A press puts one on the clip with its own wording. */
-function GraphicsGrid({ tl, onSeek }: { tl: Timeline; onSeek: (sec: number) => void }) {
+export function GraphicsGrid({ tl, onSeek }: { tl: Timeline; onSeek: (sec: number) => void }) {
 	const t = useScopedT("editor");
 	const timeSec = useProjectStore((s) => s.currentTimeSec);
 	const document = useProjectStore((s) => s.document);
 	const { settings } = useEditorSettings();
 	const portrait = resolveAspectRatioValue(document, settings.aspectRatio) < 1;
 	const { target, index, at } = useTargetClip(tl);
-	const [templates, setTemplates] = useState<GraphicTemplate[]>([]);
+	// null until the list has answered, so the empty text does not flash while it loads.
+	const [templates, setTemplates] = useState<GraphicTemplate[] | null>(null);
 	const [stills, setStills] = useState<Record<string, string>>({});
 	const [busy, setBusy] = useState<string | null>(null);
 
 	useEffect(() => {
 		let live = true;
 		void (async () => {
-			const list = await window.electronAPI.graphics.list();
+			const list = await window.electronAPI.graphics.list().catch(() => [] as GraphicTemplate[]);
 			if (!live) return;
 			setTemplates(list);
 			for (const template of list) {
@@ -345,8 +346,11 @@ function GraphicsGrid({ tl, onSeek }: { tl: Timeline; onSeek: (sec: number) => v
 				{t("studio.graphics")}
 				{target ? <span>{clipLabel(document, target, index)}</span> : null}
 			</div>
+			{templates?.length === 0 ? (
+				<p className={styles.layoutEmpty}>{t("studio.graphicsEmpty")}</p>
+			) : null}
 			<div className={styles.graphicGrid}>
-				{templates.map((template) => {
+				{(templates ?? []).map((template) => {
 					const still = stills[`${template.id}:${portrait}`];
 					return (
 						<button

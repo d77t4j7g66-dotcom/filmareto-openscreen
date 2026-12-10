@@ -1,15 +1,16 @@
-// Non-destructive translation layer for captions.
+// READ ONLY: the translation an old project already has.
 //
-// The rule this module exists to enforce: **the transcript is the SSOT and is
-// never rewritten**. A translation is a side table keyed by transcript segment
-// id — timings, word boundaries and the original text all stay untouched, so
-// switching back to the original language is a no-op read and re-transcribing
-// never silently loses a translation's *timing* (only text whose segment id
-// vanished becomes unused).
+// The app no longer writes a translation: the Translate and Display controls and the three tools
+// that wrote one are gone (captions part 2). What stays is the reading, because a project made
+// before the looks keeps its translation in the file and keeps drawing it until a look is chosen
+// (`getCaptionTranslations`, read by `useCaptions.ts`, `sceneDescription.ts`, `captionProject.ts`).
+// Choosing a look sets `language` to `null`; the data stays in the file, unread.
 //
-// Keying by segment id (not by caption line) is deliberate: caption lines are a
-// derived, settings-dependent grouping — change "words per line" and every line
-// boundary moves — whereas a segment is a stable unit of the transcript.
+// The rule it was built on still holds: **the transcript is the SSOT and is never rewritten**. A
+// translation is a side table keyed by transcript segment id — timings, word boundaries and the
+// original text stay untouched. Keying by segment id (not by caption line) was deliberate: caption
+// lines are a derived, settings-dependent grouping, whereas a segment is a stable unit of the
+// transcript.
 //
 // Stored in the `legacyEditor` passthrough envelope, like `settings.ts`.
 
@@ -74,62 +75,6 @@ export function getCaptionTranslations(doc: AxcutDocument | null | undefined): C
 		};
 	}
 	return out;
-}
-
-/**
- * Merge one asset's translated segments into a language layer, creating the
- * layer if it doesn't exist. Merging (rather than replacing) is what lets a
- * multi-asset project be translated one asset at a time, and lets a re-run over
- * a subset of segments patch just those.
- */
-export function putCaptionTranslation(
-	doc: AxcutDocument,
-	input: {
-		language: string;
-		label: string;
-		assetId: string;
-		segments: Record<string, string>;
-		model?: string;
-		updatedAt?: string;
-	},
-): AxcutDocument {
-	const existing = getCaptionTranslations(doc);
-	const previous = existing[input.language];
-	const merged: CaptionTranslation = {
-		language: input.language,
-		label: input.label || previous?.label || input.language,
-		updatedAt: input.updatedAt ?? new Date().toISOString(),
-		...(input.model ? { model: input.model } : previous?.model ? { model: previous.model } : {}),
-		byAsset: {
-			...(previous?.byAsset ?? {}),
-			[input.assetId]: {
-				...(previous?.byAsset?.[input.assetId] ?? {}),
-				...input.segments,
-			},
-		},
-	};
-
-	return {
-		...doc,
-		legacyEditor: {
-			...(legacyBlob(doc) ?? {}),
-			captionTranslations: { ...existing, [input.language]: merged },
-		} as Record<string, unknown>,
-	};
-}
-
-/** Drop a whole language layer. The transcript is unaffected, by construction. */
-export function removeCaptionTranslation(doc: AxcutDocument, language: string): AxcutDocument {
-	const existing = getCaptionTranslations(doc);
-	if (!(language in existing)) return doc;
-	const { [language]: _dropped, ...rest } = existing;
-	return {
-		...doc,
-		legacyEditor: {
-			...(legacyBlob(doc) ?? {}),
-			captionTranslations: rest,
-		} as Record<string, unknown>,
-	};
 }
 
 /**
@@ -223,34 +168,4 @@ export function captionTranslationUnits(transcript: AxcutTranscript): CaptionTra
 	flush();
 
 	return units;
-}
-
-/**
- * Units of `transcript` that have no text yet in `language` — the work list for
- * a (re)translation run, so an interrupted or extended translation only costs
- * the missing pieces.
- */
-export function untranslatedUnits(
-	transcript: AxcutTranscript,
-	translations: CaptionTranslations,
-	language: string,
-): CaptionTranslationUnit[] {
-	const done = translations[language]?.byAsset[transcript.assetId] ?? {};
-	return captionTranslationUnits(transcript).filter((unit) => {
-		const existing = done[unit.id];
-		return typeof existing !== "string" || existing.trim().length === 0;
-	});
-}
-
-/** How much of one asset's transcript is covered by a language layer. */
-export function translationCoverage(
-	transcript: AxcutTranscript,
-	translations: CaptionTranslations,
-	language: string,
-): { translated: number; total: number } {
-	const total = captionTranslationUnits(transcript).length;
-	return {
-		translated: total - untranslatedUnits(transcript, translations, language).length,
-		total,
-	};
 }

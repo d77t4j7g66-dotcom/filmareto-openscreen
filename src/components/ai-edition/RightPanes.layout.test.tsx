@@ -263,6 +263,34 @@ describe("LayoutPane picture-in-picture camera", () => {
 		expect(stored()).toMatchObject({ webcamMaskShape: "square", webcamRoundness: 0.55 });
 	});
 
+	// A legacy non-uniform crop of a landscape camera (576x1080 of 1920x1080) is a portrait box, but
+	// the camera is not portrait: the pane shows beta's square, and a roundness touch stores no shape.
+	it("keeps a landscape camera with a narrow legacy crop on the square", () => {
+		const doc = seedProject(true);
+		const asset = doc.assets[0];
+		const cropped: AxcutDocument = {
+			...doc,
+			assets: [
+				{
+					...asset,
+					cameraTrack: asset.cameraTrack
+						? { ...asset.cameraTrack, width: 1920, height: 1080 }
+						: null,
+				},
+			],
+			legacyEditor: {
+				webcamLayoutPreset: "picture-in-picture",
+				webcamCropRegion: { x: 0.35, y: 0, width: 0.3, height: 1 },
+			},
+		};
+		renderLayout(cropped);
+		const roundness = () => screen.getByRole("slider", { name: "Roundness" });
+		expect(roundness()).toHaveValue("70");
+		fireEvent.change(roundness(), { target: { value: "50" } });
+		expect(stored()).toMatchObject({ webcamRoundness: 0.5 });
+		expect(stored()).not.toHaveProperty("webcamMaskShape");
+	});
+
 	it("places the camera on one of eight anchors, bottom right by default", () => {
 		renderLayout(seedProject(true));
 		const grid = screen.getByRole("group", { name: "Position" });

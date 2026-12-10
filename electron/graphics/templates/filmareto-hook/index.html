@@ -1,0 +1,443 @@
+<!doctype html>
+<html data-graphic-name="Filmareto Hook" data-graphic-hold="2.7" data-composition-variables='[
+{"id":"style","type":"string","label":"Στυλ (podcast, ads, pill)","default":"podcast"},
+{"id":"layout","type":"string","label":"Διάταξη (auto ή όνομα)","default":"auto"},
+{"id":"text","type":"string","label":"Λόγια (*λέξη-κλειδί*)","default":"ΚΑΘΕ ΑΠΟΦΑΣΗ ΕΧΕΙ ΕΝΑ *ΚΡΙΤΗΡΙΟ*"},
+{"id":"accent","type":"string","label":"Χρώμα λέξης","default":""},
+{"id":"place","type":"string","label":"Θέση (chest, top)","default":"chest"},
+{"id":"beats","type":"string","label":"Χρόνοι λέξεων (δευτ., με κόμμα)","default":""},
+{"id":"face","type":"string","label":"Πρόσωπο (κορυφή, μάτια, στόμα, πηγούνι σε % ύψους)","default":""}]'>
+<head><meta charset="utf-8"><style>
+@font-face{font-family:"FH Geo XB";src:url("fonts/Geologica-ExtraBold.ttf")}
+@font-face{font-family:"FH Geo XBI";src:url("fonts/Geologica-ExtraBoldItalic.ttf")}
+@font-face{font-family:"FH Geo Black";src:url("fonts/Geologica-Black.ttf")}
+@font-face{font-family:"FH Geo BlackI";src:url("fonts/Geologica-BlackItalic.ttf")}
+@font-face{font-family:"FH Inter";src:url("fonts/Inter.ttf");font-weight:100 900}
+@font-face{font-family:"FH OpenSans";src:url("fonts/OpenSans-800.ttf")}
+html,body{margin:0;width:100%;height:100%;background:transparent;overflow:hidden}
+#root{position:absolute;inset:0;overflow:hidden}
+#stage{position:absolute;left:0;top:0;width:1080px;height:1920px;transform-origin:0 0}
+#scrim{position:absolute;left:-1200px;right:-1200px;top:1040px;bottom:0;opacity:0;
+ background:linear-gradient(to bottom,rgba(0,0,0,0) 0%,rgba(0,0,0,.55) 45%,rgba(0,0,0,.97) 100%)}
+.row{position:absolute;white-space:pre;line-height:1}
+.u{display:inline-block;position:relative;will-change:transform}
+.u .l{position:relative;display:inline-block}
+.u .l>span{display:block}
+.u .fx{position:absolute;left:0;top:0}
+.wh{background:linear-gradient(180deg,#fff 20%,#e2e2e2 100%);-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent}
+.pl{background:radial-gradient(circle at 18% 30%,#ffd166 0,transparent 42%),radial-gradient(circle at 78% 62%,#fff0c2 0,transparent 34%),radial-gradient(circle at 48% 100%,#b8350a 0,transparent 55%),linear-gradient(115deg,#d9480f,#f7931e 50%,#e8590c);background-size:170% 170%,150% 150%,190% 190%,100% 100%;-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent}
+</style></head>
+<body><div id="root" data-composition-id="main" data-start="0" data-duration="3" data-fit-format>
+<div id="stage"><div id="scrim"></div></div></div>
+<script>
+(function(){
+const FPS=30, DUR=3.0, OUT=0.28;
+const V=Object.assign({style:"podcast",layout:"auto",text:"ΚΑΘΕ ΑΠΟΦΑΣΗ ΕΧΕΙ ΕΝΑ *ΚΡΙΤΗΡΙΟ*",accent:"",place:"chest",beats:"",face:""},window.__hfVariables||{});
+const root=document.getElementById("root"), stage=document.getElementById("stage"), scrim=document.getElementById("scrim");
+
+/* ---------- words ---------- */
+const SMALL=new Set("ο η το οι τα του της των τον την στο στη στην στον στα στις στους και κι να θα με σε σου μου μας σας για από απο που πως ως αν δεν μη μην ενα ένα μια μία ειναι είναι εχει έχει ειμαι είμαι τι ή a an the to of in on is it i and or for at by be you your my me we".split(" "));
+const deacc=s=>s.normalize("NFD").replace(/[́́]/g,"").normalize("NFC");
+const caps=s=>deacc(s.toUpperCase());
+function parse(t){
+  t=t.trim().replace(/\s+/g," ");
+  const m=/\*([^*]+)\*/.exec(t);
+  let before,big,after;
+  if(m){before=t.slice(0,m.index).trim();big=m[1].trim();after=t.slice(m.index+m[0].length).trim();}
+  else{ // the word that carries the line: a number first, else the longest word that is not small
+    const w=t.split(" ");let k=w.findIndex(x=>/\d/.test(x));
+    if(k<0){let best=-1;w.forEach((x,i)=>{const c=x.replace(/[^\p{L}]/gu,"");if(!SMALL.has(c.toLowerCase())&&c.length>=best){best=c.length;k=i;}});}
+    if(k<0)k=w.length-1;
+    before=w.slice(0,k).join(" ");big=w[k];after=w.slice(k+1).join(" ");
+  }
+  return {before:before?before.split(" "):[],big:big.split(" "),after:after?after.split(" "):[]};
+}
+// rows of at most 3 content words; a small word never ends a row
+function chunk(words,max){
+  const rows=[];let cur=[],n=0;
+  for(const w of words){
+    const small=SMALL.has(w.replace(/[^\p{L}]/gu,"").toLowerCase());
+    if(n>=max&&!small){rows.push(cur);cur=[];n=0;}
+    cur.push(w);if(!small)n++;
+  }
+  if(cur.length)rows.push(cur);
+  for(let i=0;i<rows.length-1;i++){const r=rows[i];while(r.length>1&&SMALL.has(r[r.length-1].replace(/[^\p{L}]/gu,"").toLowerCase()))rows[i+1].unshift(r.pop());}
+  const out=rows.filter(r=>r.length);
+  // no row of one lone word: it joins the row above
+  if(out.length>1&&out[out.length-1].length===1)out[out.length-2].push(...out.pop());
+  return out;
+}
+
+/* ---------- materials (the three Filmareto styles) ---------- */
+const ST={
+ podcast:{W:700,cx:540,base:1420,top:300,gap:4,smallFont:"FH Geo XB",bigFont:"FH Geo Black",bigItal:"FH Geo BlackI",tailFont:"FH Geo XBI",
+   smallMax:78,bigMax:150,bigItalMax:200,tailMax:66,ratio:2.3,track:"-0.01em",scrim:true,accent:"#F7931E",
+   enter:{rise:48,blur:16,dur:0.5,ease:"p3",scale:1}},
+ ads:{W:700,cx:540,base:1440,top:320,gap:6,smallFont:"FH Inter",smallW:800,bigFont:"FH Inter",bigW:900,bigItal:"FH Inter",tailFont:"FH Inter",
+   smallMax:52,bigMax:150,bigItalMax:160,tailMax:46,ratio:3.0,track:"-0.035em",smallTrack:"0.01em",scrim:false,accent:"#E8951B",
+   enter:{rise:70,blur:12,dur:0.42,ease:"back",scale:0.86}},
+ pill:{W:640,cx:540,base:1420,top:300,gap:2,smallFont:"FH OpenSans",bigFont:"FH OpenSans",bigItal:"FH OpenSans",tailFont:"FH OpenSans",
+   smallMax:58,bigMax:104,bigItalMax:104,tailMax:52,ratio:1.9,track:"-0.01em",scrim:false,accent:"#F7931E",
+   enter:{rise:26,blur:0,dur:0.26,ease:"back",scale:0.9}}
+};
+const S=ST[V.style]||ST.podcast;
+const ACC=(V.accent&&/^#?[0-9a-f]{6}$/i.test(V.accent))?(V.accent[0]=="#"?V.accent:"#"+V.accent):S.accent;
+
+/* ---------- podcast and pill: the Filmareto Podcast clips' own look (FRANCIS_3 overlay.py) ---------- */
+const SAFE={l:65,r:930,t:270,b:1440};
+const clamp01=x=>Math.max(0,Math.min(1,x));
+const ease3=x=>1-Math.pow(1-x,3);
+const lean=w=>SMALL.has(deacc(w.replace(/[^\p{L}]/gu,"").toLowerCase()));
+const capsWord=w=>caps(w).replace(/[^\p{L}\p{N};!?%]/gu,"");
+// One time per spoken word, seconds from the hook's start: the beats, else evenly over the hook.
+function wordTimes(n,last){
+  const b=String(V.beats||"").split(",").map(Number).filter(x=>isFinite(x));
+  return Array.from({length:n},(_,i)=>Math.min(last,b.length?b[Math.min(i,b.length-1)]:0.1+i*Math.min(0.32,last/Math.max(1,n))));
+}
+// The block's top edge inside the safe area: under the chin, else above the head, else the default.
+function placeTop(h,fallbackTop){
+  const F=String(V.face||"").split(",").map(Number);
+  if(F.length===4&&F.every(x=>isFinite(x))){
+    const head=F[0]/100*1920-30, chin=F[3]/100*1920+30;
+    const below=Math.max(SAFE.t,chin);
+    if(below+h<=SAFE.b)return below;
+    if(head-h>=SAFE.t)return head-h;
+    return Math.max(SAFE.t,SAFE.b-h);
+  }
+  return Math.max(SAFE.t,Math.min(SAFE.b-h,fallbackTop));
+}
+function fitStage(){const fit=root.getBoundingClientRect();const k=Math.min(fit.width/1080,fit.height/1920);
+  stage.style.transform=`translate(${(fit.width-1080*k)/2}px,${(fit.height-1920*k)/2}px) scale(${k})`;}
+function baselineOf(el){const m=document.createElement("span");m.style.cssText="display:inline-block;width:0;height:0;vertical-align:baseline";el.appendChild(m);const y=m.offsetTop;m.remove();return y;}
+function hookTimeline(render){let cur=0;
+  window.__timelines.main={pause(){return this},play(){return this},seek(x){cur=x;render(x);return this},time(){return cur},duration(){return DUR},totalDuration(){return DUR}};
+  window.__graphicFit=()=>{fitStage();render(cur);};
+  return ()=>cur;}
+
+// Podcast: rows of one width (the first row sets it), small rows white, the key row orange plasma
+// with a glow; every word rises out of a blur on its own time; a strong shadow under every row.
+function podcastHook(){
+  const EW=760, GAP=16, CAP={s:96,b:200}, FONT={s:"FH Geo XB",b:"FH Geo Black"};
+  const w=parse(V.text);
+  // A key too short to carry a row (a number, a short word) takes the words after it.
+  while(w.after.length&&(w.big.join("").length<5||lean(w.big[w.big.length-1])))w.big.push(w.after.shift());
+  const spec=[];let wi=0;
+  const add=(words,role)=>{if(!words.length)return;const rows=words.length>4?chunk(words,3):[words];for(const r of rows){spec.push({words:r,role,wi});wi+=r.length;}};
+  add(w.before,"s");add(w.big,"b");add(w.after,"s");
+  const times=wordTimes(wi,DUR-0.9);
+  for(const r of spec){
+    const el=document.createElement("div");el.className="row";el.style.fontFamily='"'+FONT[r.role]+'"';
+    el.style.filter=r.role==="b"?"drop-shadow(0 3px 2px rgba(0,0,0,.95)) drop-shadow(0 16px 14px rgba(0,0,0,.9)) drop-shadow(0 0 16px rgba(247,147,30,.7))":"drop-shadow(0 3px 2px rgba(0,0,0,.95)) drop-shadow(0 10px 14px rgba(0,0,0,.9))";
+    r.units=r.words.map((x,k)=>{const u=document.createElement("span");u.className="u "+(r.role==="b"?"pl":"wh");u.textContent=capsWord(x)+(k<r.words.length-1?" ":"");el.appendChild(u);return u;});
+    el.style.zIndex=String(40-spec.indexOf(r)); // the upper row a layer above: its shadow falls on the row under it
+    stage.appendChild(el);r.el=el;
+  }
+  const lay=()=>{
+    fitStage();
+    let ref=null;
+    for(const r of spec){r.el.style.fontSize="100px";const w100=r.el.getBoundingClientRect().width/(stage.getBoundingClientRect().width/1080);
+      r.size=ref===null?Math.min(CAP[r.role],EW*100/w100):Math.min(CAP[r.role],ref*100/w100);
+      if(ref===null)ref=w100*r.size/100;r.el.style.fontSize=r.size+"px";}
+    // stacked bottom-up: a row's baseline sits its cap height plus the gap under the row above
+    let y=0;for(let i=spec.length-1;i>=0;i--){spec[i].rel=y;y-=spec[i].size*0.71+GAP;}
+    const top=spec[0].rel-spec[0].size*0.71, h=-top+spec[spec.length-1].size*0.06;
+    const t0=placeTop(h,1420-h);
+    for(const r of spec){const k=stage.getBoundingClientRect().width/1080;const wpx=r.el.getBoundingClientRect().width/k;
+      r.el.style.left=(540-wpx/2)+"px";r.el.style.top="0px";const bl=baselineOf(r.el);r.el.style.top=(t0-top+r.rel-bl)+"px";}
+    scrim.style.top=Math.max(700,t0-260)+"px";scrim.style.display=t0>760?"block":"none";
+  };
+  const KEYS=[[0,0,100,0,0,100],[80,40,20,90,60,0],[30,100,90,20,100,60],[100,60,0,50,20,20]];
+  const render=t=>{
+    const out=clamp01((t-(DUR-0.3))/0.3);
+    scrim.style.opacity=(clamp01((t-times[0]+0.35)/0.3)*(1-out)).toFixed(3);
+    spec.forEach(r=>r.units.forEach((u,k)=>{
+      const lt=t-(times[r.wi+k]-0.04), p=clamp01(lt/0.5), e=ease3(p);
+      u.style.opacity=(clamp01(lt/0.28)*(1-out)).toFixed(3);
+      u.style.transform=`translateY(${(48*(1-e)).toFixed(1)}px)`;
+      const bl=16*(1-e)+6*out;u.style.filter=bl>0.05?`blur(${bl.toFixed(2)}px)`:"none";
+      if(r.role==="b"){const q=clamp01((t-times[r.wi])/Math.max(0.3,DUR-times[r.wi]))*3;const i=Math.min(2,Math.floor(q)),f=0.5-0.5*Math.cos(Math.PI*(q-i));const a=KEYS[i],b=KEYS[i+1];
+        const v=a.map((x,j)=>x+(b[j]-x)*f);u.style.backgroundPosition=`${v[0]}% ${v[1]}%,${v[2]}% ${v[3]}%,${v[4]}% ${v[5]}%,0 0`;}
+    }));
+  };
+  const now=hookTimeline(render);
+  document.fonts.ready.then(()=>{lay();render(now());window.__renderReady=true;});
+}
+
+// Pill: his karaoke pill. One line at a time, at most 3 words and 24 letters, a line never ends on
+// a leaning word, a new line after . , ; ! ?; one size always; white box with rounded corners,
+// text in its exact middle, each word grey until it is said, then black.
+function pillHook(){
+  const SIZE=40, PX=26, PY=22, RAD=14, MAXW=440, GREY="#9e9e9e"; // his pill at 0.65
+  const raw=V.text.replace(/\*/g,"").trim().split(/\s+/).filter(Boolean);
+  // as overlay.py's build_lines: <=3 content words (leaning ones do not count) and <=4 words, a
+  // line never ends on a leaning word (it leads the next), a hard break after . ; ! ?
+  const lines=[];let cur=[];
+  const letters=ws=>ws.map(capsWord).join(" ").length;
+  const close=(c,force)=>{const carry=[];if(!force)while(c.length>1&&lean(c[c.length-1]))carry.unshift(c.pop());lines.push(c);return carry;};
+  raw.forEach((x,i)=>{
+    if(cur.length&&letters([...cur,x])>24){const carry=[];while(cur.length>1&&lean(cur[cur.length-1]))carry.unshift(cur.pop());lines.push(cur);cur=carry;}
+    cur.push(x);
+    if(/[.,;!?:·]$/.test(x)){cur=close(cur,true),cur=[];return;}
+    const content=cur.filter(y=>!lean(y)).length;
+    if(content>=3||cur.length>=4||(content>=2&&i+1<raw.length&&lean(raw[i+1])))cur=close(cur,false);
+  });
+  if(cur.length)lines.push(cur);
+  const times=wordTimes(raw.length,DUR-0.35);
+  const box=document.createElement("div");box.style.cssText=`position:absolute;background:#fff;border-radius:${RAD}px;opacity:0`;stage.appendChild(box);
+  let wi=0;const L=lines.map(ws=>{const el=document.createElement("div");el.className="row";el.style.cssText+=`font-family:"FH OpenSans";font-size:${SIZE}px;word-spacing:-0.08em;opacity:0`;
+    const units=ws.map((x,k)=>{const u=document.createElement("span");u.textContent=capsWord(x)+(k<ws.length-1?" ":"");u.style.color=GREY;el.appendChild(u);return u;});
+    stage.appendChild(el);const l={el,units,wi,n:ws.length};wi+=ws.length;return l;});
+  let top0=0;
+  const lay=()=>{
+    fitStage();const k=stage.getBoundingClientRect().width/1080;const cap=Math.round(SIZE*0.714), h=2*PY+cap;
+    top0=placeTop(h,1300-h/2);
+    for(const l of L){l.el.style.fontSize=SIZE+"px";l.w=l.el.getBoundingClientRect().width/k;
+      if(l.w>MAXW){l.el.style.fontSize=(SIZE*MAXW/l.w)+"px";l.w=MAXW;} // one word longer than the pill: the only time it is smaller
+      l.el.style.left=(540-l.w/2)+"px";l.el.style.top="0px";const bl=baselineOf(l.el);l.el.style.top=(top0+PY+cap-bl)+"px";}
+    box.style.top=top0+"px";box.style.height=h+"px";
+  };
+  const render=t=>{
+    let shown=-1;L.forEach((l,i)=>{if(t>=times[l.wi]-0.03)shown=i;});
+    L.forEach((l,i)=>{l.el.style.opacity=i===shown?"1":"0";l.units.forEach((u,j)=>u.style.color=t>=times[l.wi+j]-0.02?"#000":GREY);});
+    if(shown<0){box.style.opacity="0";return;}
+    const l=L[shown];box.style.opacity="1";box.style.left=(540-l.w/2-PX)+"px";box.style.width=(l.w+2*PX)+"px";
+  };
+  const now=hookTimeline(render);
+  document.fonts.ready.then(()=>{lay();render(now());window.__renderReady=true;});
+}
+
+if(V.style==="pill"){pillHook();return;}
+if(V.style!=="ads"){podcastHook();return;}
+
+/* ---------- layouts: the row grammar (role, kind, how it comes in, when) ---------- */
+// kind: small | big | tail (small italic lowercase) | giant (number)
+// unit: word | letter | all ; enter: rise | blur | flicker | letters | pop
+// startF: row start in frames ; anchor: big-left | big-right | none ; fit: own | match (same width as the block)
+const L={
+ duo:      [{role:"before",kind:"small",unit:"word",startF:0},{role:"big",kind:"big",unit:"all",enter:"rise",startF:7}],
+ "duo-letters":[{role:"before",kind:"small",unit:"word",startF:0},{role:"big",kind:"big",unit:"letter",enter:"rise",startF:7,ital:true}],
+ "duo-stagger":[{role:"before",kind:"small",unit:"word",startF:0,anchor:"big-left"},{role:"big",kind:"big",unit:"letter",enter:"rise",startF:11}],
+ trio:     [{role:"before",kind:"small",unit:"word",startF:0},{role:"big",kind:"big",unit:"all",enter:"rise",startF:11},{role:"after",kind:"small",unit:"word",startF:21}],
+ "trio-stagger":[{role:"before",kind:"small",unit:"word",startF:0,anchor:"big-left"},{role:"big",kind:"big",unit:"letter",enter:"rise",startF:11,ital:true},{role:"after",kind:"small",unit:"word",startF:21,anchor:"big-right"}],
+ "trio-blur":[{role:"before",kind:"small",unit:"word",startF:0},{role:"big",kind:"big",unit:"all",enter:"blur",startF:14},{role:"after",kind:"small",unit:"word",startF:21}],
+ lead:     [{role:"big",kind:"big",unit:"all",enter:"rise",startF:0},{role:"after",kind:"small",unit:"word",startF:7}],
+ "lead-tail":[{role:"big",kind:"big",unit:"all",enter:"rise",startF:0,ital:true},{role:"after",kind:"tail",unit:"word",startF:7,anchor:"big-right"}],
+ "tail":   [{role:"before",kind:"small",unit:"word",startF:0},{role:"big",kind:"big",unit:"all",enter:"rise",startF:11,ital:true},{role:"after",kind:"tail",unit:"word",startF:18,anchor:"big-right"}],
+ stack:    [{role:"before",kind:"small",unit:"word",startF:0,split:true},{role:"big",kind:"big",unit:"all",enter:"blur",startF:18}],
+ equal:    [{role:"before",kind:"small",unit:"word",startF:0,fit:"match"},{role:"big",kind:"big",unit:"all",enter:"rise",startF:12,fit:"match"},{role:"after",kind:"small",unit:"word",startF:24,fit:"match"}],
+ flicker:  [{role:"before",kind:"small",unit:"word",startF:0},{role:"big",kind:"big",unit:"all",enter:"flicker",startF:7}],
+ pop:      [{role:"before",kind:"small",unit:"letter",startF:0},{role:"big",kind:"big",unit:"all",enter:"pop",startF:7},{role:"after",kind:"small",unit:"letter",startF:14}],
+ number:   [{role:"before",kind:"small",unit:"word",startF:0},{role:"big",kind:"giant",unit:"all",enter:"flicker",startF:7},{role:"after",kind:"small",unit:"word",startF:14}],
+ solo:     [{role:"big",kind:"big",unit:"letter",enter:"rise",startF:0}],
+ cta:      [{role:"before",kind:"small",unit:"all",startF:0},{role:"big",kind:"big",unit:"all",enter:"pop",startF:7,quote:true}]
+};
+const W=parse(V.text);
+function pick(){
+  if(L[V.layout])return V.layout;
+  const b=W.before.length,a=W.after.length,num=/^\d[\d.,%]*$/.test(W.big.join(""));
+  if(/^(γραψε|γράψε|comment|σχολιασε|σχολίασε)$/i.test(W.before.join(" ")))return "cta";
+  if(num&&W.big.join("").length<=4)return "number";
+  if(!b&&!a)return "solo";
+  if(!b)return "lead";
+  if(!a)return b>=4?"stack":"duo";
+  return "trio";
+}
+const LAY=pick();
+
+/* ---------- build ---------- */
+const rowsSpec=[];
+const OFF={before:0,big:W.before.length,after:W.before.length+W.big.length};
+for(const r of L[LAY]){
+  let words=W[r.role]||[];let wi=OFF[r.role]||0;
+  if(r.role==="before"&&LAY==="cta")words=W.before;
+  if(!words.length)continue;
+  if(r.kind==="small"&&(r.split||words.length>4)){for(const c of chunk(words,r.split?2:3)){rowsSpec.push(Object.assign({},r,{words:c,wi,anchor:rowsSpec.length?"none":r.anchor}));wi+=c.length;}}
+  else rowsSpec.push(Object.assign({},r,{words,wi}));
+}
+// stagger: split rows each get their own start, Neo-style (0,4,7,11,...)
+const STEPS=[0,4,7,11,14,18,21,25];
+rowsSpec.forEach((r,i)=>{if(r.split||r.startF===undefined)r.startF=STEPS[Math.min(i,STEPS.length-1)];});
+rowsSpec.forEach((r,i)=>{if(i>0&&r.startF<=rowsSpec[i-1].startF)r.startF=rowsSpec[i-1].startF+4;});
+// On the voice: when the words' spoken times are given (seconds from the hook's start, one per
+// word), each row comes in a little before its first word is said, and each word of a word-by-word
+// row on its own. Late words are held back to leave the whole lockup on screen before the way out.
+const BEATS=String(V.beats||"").split(",").map(Number).filter(x=>isFinite(x));
+const LATEST=(DUR-OUT-0.75)*FPS;
+if(BEATS.length){
+  const at=i=>Math.max(0,Math.min(LATEST,Math.round(((BEATS[Math.min(i,BEATS.length-1)])-0.06)*FPS)));
+  rowsSpec.forEach((r,i)=>{r.startF=at(r.wi);if(i>0&&r.startF<rowsSpec[i-1].startF)r.startF=rowsSpec[i-1].startF;
+    if(r.unit==="word")r.wordF=r.words.map((_,k)=>Math.max(0,at(r.wi+k)-r.startF));});
+}
+
+function textOf(r){
+  let s=r.words.join(" ");
+  if(r.kind==="tail")return s.toLowerCase();
+  s=caps(s);
+  if(r.quote)s="«"+s.replace(/[«»"]/g,"")+"»";
+  return s;
+}
+function fontOf(r){
+  if(r.kind==="tail")return {f:S.tailFont,w:S.smallW||400,st:V.style==="ads"?"italic":"normal"};
+  if(r.kind==="small")return {f:S.smallFont,w:S.smallW||400,st:"normal"};
+  return {f:r.ital?S.bigItal:S.bigFont,w:S.bigW||400,st:(r.ital&&V.style==="ads")?"italic":"normal"};
+}
+const els=[];
+for(const r of rowsSpec){
+  const el=document.createElement("div");el.className="row "+r.kind;
+  const fo=fontOf(r);el.style.fontFamily='"'+fo.f+'"';el.style.fontWeight=fo.w;el.style.fontStyle=fo.st;
+  el.style.letterSpacing=(r.kind==="small"&&S.smallTrack)?S.smallTrack:S.track;
+  const txt=textOf(r);
+  const units=r.unit==="all"?[txt]:r.unit==="word"?txt.split(/(?<= )/):[...txt];
+  r.units=[];
+  for(const u of units){
+    const s=document.createElement("span");s.className="u";
+    const l=document.createElement("span");l.className="l";
+    material(l,u,r);s.appendChild(l);el.appendChild(s);r.units.push(s);
+  }
+  stage.appendChild(el);r.el=el;els.push(el);
+}
+function shadowCast(k){return `0 3px 2px rgba(0,0,0,.95), 0 ${10+6*k}px 14px rgba(0,0,0,.9)`;}
+function material(l,u,r){
+  const big=r.kind==="big"||r.kind==="giant";
+  const base=document.createElement("span");base.textContent=u;l.appendChild(base);
+  if(V.style==="podcast"){
+    if(!big){base.style.color="#fff";base.style.textShadow=shadowCast(0);return;}
+    base.style.color="#b8350a";base.style.textShadow=shadowCast(1)+", 0 0 16px rgba(247,147,30,.7)";
+    const f=document.createElement("span");f.className="fx plasma";f.textContent=u;
+    f.style.cssText+="color:transparent;-webkit-background-clip:text;background-clip:text;background-size:300% 300%;"+
+      "background-image:radial-gradient(60% 90% at var(--px,30%) 25%,rgba(255,209,102,.95) 0%,rgba(255,209,102,0) 60%),linear-gradient(180deg,#ffb347 0%,"+ACC+" 45%,#d9480f 85%,#b8350a 100%)";f.style.backgroundSize="100% 100%";
+    l.appendChild(f);return;
+  }
+  if(V.style==="ads"){
+    if(!big){base.style.color="#FFF7EC";base.style.textShadow="0 2px 2px rgba(0,0,0,.95), 0 0 10px rgba(0,0,0,.75), 0 6px 26px rgba(0,0,0,.8)";return;}
+    // extrusion: the deep gold stacked downwards, then a soft cast shadow
+    let ex=[];for(let i=1;i<=9;i++)ex.push(`0 ${i*1.6}px 0 ${i<4?"#A35A0B":"#7A4306"}`);
+    ex.push("0 18px 26px rgba(0,0,0,.65)");
+    base.style.color="#7A4306";base.style.textShadow=ex.join(",");
+    const f=document.createElement("span");f.className="fx gold";f.textContent=u;
+    f.style.cssText+="color:transparent;-webkit-background-clip:text;background-clip:text;"+
+      "background-image:linear-gradient(180deg,#FFE7A8 0%,#FFC45A 28%,"+ACC+" 58%,#B8650E 100%)";
+    const s=document.createElement("span");s.className="fx shine";s.textContent=u;
+    s.style.cssText+="color:transparent;-webkit-background-clip:text;background-clip:text;background-size:250% 100%;"+
+      "background-image:linear-gradient(105deg,rgba(255,255,255,0) 40%,rgba(255,255,255,.85) 50%,rgba(255,255,255,0) 60%)";
+    l.appendChild(f);l.appendChild(s);return;
+  }
+  // pill: white plates, black words; the key word's plate in the accent
+  if(!big){base.style.color="#fff";base.style.textShadow="0 2px 3px rgba(0,0,0,.9), 0 8px 18px rgba(0,0,0,.55)";return;}
+  base.style.color="#000";
+}
+
+/* ---------- layout (after the fonts) ---------- */
+let laid=false;
+function measure(el,size){el.style.fontSize=size+"px";return el.getBoundingClientRect().width;}
+function layout(){
+  const fit=root.getBoundingClientRect();const k=Math.min(fit.width/1080,fit.height/1920);
+  stage.style.transform=`translate(${(fit.width-1080*k)/2}px,${(fit.height-1920*k)/2}px) scale(${k})`;
+  // big row first: as big as the block width allows
+  const big=rowsSpec.find(r=>r.kind==="big"||r.kind==="giant");
+  const bw=W.big.join(" ").length;
+  let bmax=big&&big.kind==="giant"?(V.style==="ads"?280:300):(big&&big.ital?S.bigItalMax:S.bigMax);
+  for(const r of rowsSpec){
+    const max=r.kind==="small"?S.smallMax:r.kind==="tail"?S.tailMax:bmax;
+    const w1=measure(r.el,100);let size=Math.min(max,100*(r.kind==="giant"?S.W*0.55:S.W)/w1);
+    r.size=size;
+  }
+  if(big){const smallS=Math.min(S.smallMax,big.size/S.ratio);
+    for(const r of rowsSpec){if(r.kind==="small"&&r.fit!=="match"){const w1=measure(r.el,100);r.size=Math.min(smallS,100*S.W/w1);}
+      if(r.kind==="tail"){const w1=measure(r.el,100);r.size=Math.min(S.tailMax,big.size*0.42,100*S.W*0.8/w1);}}}
+  // match: every row the width of the widest
+  if(rowsSpec.some(r=>r.fit==="match")){let Wm=S.W;for(const r of rowsSpec){const w1=measure(r.el,100);r.size=Math.min(r.kind==="small"?S.smallMax*1.5:bmax*1.08,100*Wm/w1);} }
+  // Instagram's and TikTok's safe area of a 1080x1920 frame: nothing of the hook outside it.
+  const SAFE={l:65,r:930,t:270,b:1440};
+  const capH=sz=>sz*0.72;
+  const asc=V.style==="pill"?1.07:0.97;
+  const gap=S.gap+(V.style==="pill"?6:0);
+  const sized=rowsSpec.map(r=>r.size);
+  // The rows stacked bottom-up at scale f, the last row's baseline at 0: returns the block's height.
+  function stack(f){
+    rowsSpec.forEach((r,i)=>{r.size=sized[i]*f;r.el.style.fontSize=r.size+"px";r.w=r.el.getBoundingClientRect().width;});
+    // A row wider than the safe area gets smaller until it fits.
+    rowsSpec.forEach(r=>{const room=2*Math.min(S.cx-SAFE.l,SAFE.r-S.cx)*0.94-(V.style==="pill"?r.size*0.56:0);if(r.w>room){r.size*=room/r.w;r.el.style.fontSize=r.size+"px";r.w=r.el.getBoundingClientRect().width;}});
+    const order=[...rowsSpec].reverse();let yb=0;
+    order.forEach((r,i)=>{r.rel=yb;const up=order[i+1];yb-=capH(r.size)+gap+(up?up.size*(V.style==="ads"?0.32:0.04):0)+(V.style==="pill"?r.size*0.3:0);});
+    const first=rowsSpec[0];
+    const top=first.rel-first.size*asc-(V.style==="pill"?first.size*0.12:0);
+    const last=rowsSpec[rowsSpec.length-1];
+    const bottom=last.rel+(V.style==="pill"?last.size*0.2:last.size*0.25);
+    return {h:bottom-top,top,bottom};
+  }
+  // Never on the face: under the chin when it fits there, smaller if a little is missing, else
+  // above the head; with no face known, on the chest (or the top, when asked).
+  const FACE=String(V.face||"").split(",").map(Number);
+  const hasFace=FACE.length===4&&FACE.every(x=>isFinite(x));
+  let f=1,box=stack(1),base;
+  const placeIn=(lo,hi,where)=>{ // the block inside [lo,hi]; "top" hangs it from lo, "bottom" stands it on hi
+    const room=hi-lo;if(box.h>room){f=Math.max(0.55,room/box.h);box=stack(f);}
+    base=where==="top"?lo-box.top:hi-box.bottom;
+  };
+  if(hasFace){
+    const headTop=FACE[0]/100*1920-30, chin=FACE[3]/100*1920+30;
+    const below=[Math.max(SAFE.t,chin),SAFE.b], above=[SAFE.t,Math.min(SAFE.b,headTop)];
+    const roomB=below[1]-below[0], roomA=above[1]-above[0];
+    if(box.h<=roomB||roomB>=box.h*0.75||roomB>=roomA)placeIn(below[0],below[1],"top");
+    else placeIn(above[0],above[1],"bottom");
+  }else if(V.place==="top")placeIn(SAFE.t+30,SAFE.b,"top");
+  else placeIn(SAFE.t,S.base+box.bottom>SAFE.b?SAFE.b:S.base+box.bottom,"bottom");
+  rowsSpec.forEach(r=>r.base=base+r.rel);
+  // The podcast shade starts a little above the block, only when the block is low in the frame.
+  if(S.scrim){const top=base+box.top;scrim.style.top=Math.max(700,top-260)+"px";scrim.style.display=top>900?"block":"none";}
+  // x: every row centred, always inside the safe area
+  for(const r of rowsSpec){
+    const pad=V.style==="pill"&&(r.kind==="big"||r.kind==="giant")?r.size*0.28:0;
+    let x=S.cx-r.w/2;
+    x=Math.max(SAFE.l+pad,Math.min(SAFE.r-pad-r.w,x));
+    r.x=x;
+    r.el.style.left=x+"px";r.el.style.top=(r.base-r.size*asc)+"px";
+    if(pad){
+      r.el.style.background="#fff";r.el.style.padding=`${r.size*0.12}px ${r.size*0.28}px ${r.size*0.16}px`;
+      r.el.style.borderRadius=Math.round(r.size*0.2)+"px";r.el.style.left=(x-pad)+"px";r.el.style.top=(r.base-r.size*asc-r.size*0.12)+"px";
+      r.el.style.boxShadow="0 10px 30px rgba(0,0,0,.45)";
+    }
+  }
+  laid=true;
+}
+window.__graphicFit=layout;
+document.fonts.ready.then(()=>{layout();render(cur);window.__renderReady=true;});
+
+/* ---------- time ---------- */
+const clamp=x=>Math.max(0,Math.min(1,x));
+const E={p3:x=>1-Math.pow(1-x,3),back:x=>{const c=1.6;x=x-1;return 1+(c+1)*x*x*x+c*x*x;},lin:x=>x};
+let cur=0;
+function render(t){
+  cur=t;if(!laid)return;
+  const out=clamp((t-(DUR-OUT))/OUT);
+  const first=rowsSpec.length?rowsSpec[0].startF/FPS:0;
+  if(S.scrim){scrim.style.opacity=(clamp((t+0.3)/0.3)*(1-out)).toFixed(3);}
+  const en=S.enter;
+  rowsSpec.forEach((r,ri)=>{
+    const t0=r.startF/FPS+0.05;
+    const per=r.unit==="letter"?1/FPS:r.unit==="word"?2.2/FPS:0;
+    const plate=V.style==="pill"&&(r.kind==="big"||r.kind==="giant");
+    r.units.forEach((u,ui)=>{
+      const lt=t-(t0+(r.wordF&&r.wordF[ui]!==undefined?r.wordF[ui]/FPS:ui*per));
+      let o=1,ty=0,bl=0,sc=1;
+      const enter=(r.kind==="big"||r.kind==="giant")?(r.enter||"rise"):"rise";
+      if(enter==="flicker"){const f=Math.floor(lt*FPS);o=lt<0?0:([0,.5,.1,.7,.4][f]??1);}
+      else if(enter==="blur"){const p=clamp(lt/(10/FPS));const e=E.p3(p);o=clamp(lt/(8/FPS));bl=12*(1-e);sc=1.06-0.06*e;}
+      else if(enter==="pop"){const f=lt*FPS;o=clamp(lt/(3/FPS));sc=f<=0?1.35:f<5?1.35-0.4*(f/5):f<10?0.95+0.05*((f-5)/5):1;}
+      else{const p=clamp(lt/en.dur);const e=(E[en.ease]||E.p3)(p);o=clamp(lt/(en.dur*0.55));ty=en.rise*(1-e);bl=en.blur*(1-E.p3(p));sc=en.scale+(1-en.scale)*e;}
+      o*=1-out;bl+=(V.style==="podcast"?6:4)*out;sc*=1-0.04*out;
+      if(plate){r.el.style.opacity=o.toFixed(3);r.el.style.transform=`translateY(${ty.toFixed(1)}px) scale(${sc.toFixed(4)})`;r.el.style.transformOrigin='50% 60%';return;}
+      u.style.opacity=o.toFixed(3);
+      u.style.transform=`translateY(${ty.toFixed(1)}px) scale(${sc.toFixed(4)})`;
+      u.style.filter=bl>0.05?`blur(${bl.toFixed(2)}px)`:"none";
+    });
+    // moving fills: plasma drifts, gold shine sweeps
+    r.el.querySelectorAll(".plasma").forEach(p=>{const ph=0.5-0.5*Math.cos(Math.PI*clamp(t/DUR)*3);p.style.setProperty("--px",(10+ph*80).toFixed(1)+"%");});
+    r.el.querySelectorAll(".shine").forEach(p=>{const s=clamp((t-r.startF/FPS-0.35)/0.9);p.style.backgroundPosition=`${(100-s*100).toFixed(1)}% 0`;});
+  });
+}
+window.__timelines.main={pause(){return this},play(){return this},seek(x){render(x);return this},time(){return cur},duration(){return DUR},totalDuration(){return DUR}};
+})();
+</script>
+</body></html>

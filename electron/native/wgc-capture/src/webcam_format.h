@@ -29,11 +29,21 @@ struct WebcamFormat {
 //     Under that ceiling it competes like any other mode: a C920 only reaches
 //     1080p at 30 in MJPEG, its uncompressed 1080p runs at 5 fps;
 //   * only formats that fit inside the target in BOTH dimensions are eligible,
-//     so an ultrawide mode cannot sneak in on pixel count alone;
+//     so an ultrawide mode cannot sneak in on pixel count alone. The target has
+//     no orientation: the long side is compared with the target's long side and
+//     the short side with its short side, so a camera held upright (1080x1920)
+//     fits the same box as its landscape twin. That is only for a camera with no
+//     landscape or square mode fitting the target as listed (width within its
+//     width, height within its height); a camera that has one is judged that way
+//     alone, as before portrait cameras, so a landscape camera keeps its mode;
 //   * among those, the frame rate comes first: the highest rate up to the
 //     target wins, so a C920's 2304x1536 at 2 fps loses to its 1080p at 30.
 //     Ranking pixels first drove that camera at 2 to 5 fps on every preset;
 //   * then the most pixels;
+//   * then, between a mode and its turned twin (1920x1080 and 1080x1920), the one
+//     that fits the target as listed (width within its width, height within its
+//     height): the only one that fitted before portrait cameras, so a landscape
+//     camera keeps the mode it had;
 //   * then an uncompressed mode over a compressed one, which only adds a decode;
 //   * remaining ties go to the lowest frame rate that still reaches the
 //     target, else the highest available -- a 1080p60 mode is no help when we

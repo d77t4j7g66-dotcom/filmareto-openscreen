@@ -135,6 +135,31 @@ describe("axcut-schema v8", () => {
 		]);
 	});
 
+	it("annotationRegionSchema keeps fontFallback and keycapToken, and parses without them", () => {
+		const base = {
+			id: "ann_1",
+			startMs: 0,
+			endMs: 1000,
+			type: "text",
+			content: "Hi",
+			position: { x: 10, y: 10 },
+			size: { width: 20, height: 10 },
+			style: {},
+			zIndex: 1,
+		};
+		const withBoth = annotationRegionSchema.parse({
+			...base,
+			fontFallback: "Geologica Black",
+			keycapToken: "Cmd",
+		});
+		expect(withBoth.fontFallback).toBe("Geologica Black");
+		expect(withBoth.keycapToken).toBe("Cmd");
+		const without = annotationRegionSchema.parse(base);
+		expect("fontFallback" in without).toBe(false);
+		expect("keycapToken" in without).toBe(false);
+		expect(() => annotationRegionSchema.parse({ ...base, keycapToken: "x".repeat(17) })).toThrow();
+	});
+
 	it("annotationRegionSchema accepts OpenScreen-shape regions", () => {
 		const region = annotationRegionSchema.parse({
 			id: "ann_1",

@@ -40,3 +40,14 @@ export function canRecordMicrophone(): boolean {
 	const major = Number.parseInt(window.electronAPI?.getSystemVersion?.() ?? "", 10);
 	return Number.isNaN(major) || major >= 15;
 }
+
+/**
+ * Whether this machine can show a camera turned by the "Rotate camera" setting.
+ *
+ * The turn is applied where the picture is decoded for the preview and the export, and that
+ * decoder turns a picture on macOS only for now. Elsewhere the control is replaced by a notice
+ * (`rotationUnsupported`), and a take is not stamped as turned: it would be drawn sideways.
+ */
+export function canRotateCamera(): boolean {
+	return getPlatform() === "darwin";
+}

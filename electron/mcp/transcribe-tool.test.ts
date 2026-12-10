@@ -109,6 +109,182 @@ describe("transcribe, on a project's file", () => {
 		expect(saved.transcripts[0]?.words.map((w) => w.text)).toEqual(["Hello", "world"]);
 	});
 
+	it("primes Whisper as the editor does: the vocabulary, the key words of the script box and the English words of its script", async () => {
+		const document = fixtureDocument("proj_1");
+		await projects.saveProject({
+			...document,
+			project: {
+				...document.project,
+				captionScript: "Cosmodata, Φίλιππος\nΘα ανοίξουμε το Premiere και το DaVinci τώρα.",
+			},
+		});
+		const { run, transcribe } = runnerWith(async () => SPEECH);
+
+		await run(TRANSCRIBE_TOOL, { projectId: "proj_1" });
+
+		expect(transcribe).toHaveBeenCalledWith(
+			expect.objectContaining({ prompt: "OpenScreen, Cosmodata, Φίλιππος, Premiere, DaVinci" }),
+		);
+	});
+
+	it("says how many caption edits a new transcription could not keep, apart from the corrections", async () => {
+		const base = fixtureDocument("proj_1");
+		// A hidden word and a cut that the new run will not hear again where they were.
+		const flagged = documentSchema.parse({
+			...base,
+			transcripts: [
+				{
+					assetId: "asset_1",
+					language: "en",
+					segments: [
+						{
+							id: "seg_1",
+							kind: "speech",
+							startSec: 0,
+							endSec: 1,
+							text: "Hello world",
+							wordIds: ["w1", "w2"],
+						},
+					],
+					words: [
+						{
+							id: "w1",
+							segmentId: "seg_1",
+							startSec: 0,
+							endSec: 0.5,
+							text: "Hello",
+							caption: { hidden: true },
+						},
+						{
+							id: "w2",
+							segmentId: "seg_1",
+							startSec: 0.5,
+							endSec: 1,
+							text: "world",
+							caption: { breakAfter: true },
+						},
+					],
+				},
+			],
+		});
+		await projects.saveProject(flagged);
+		const elsewhere: SttTranscribeResponse = {
+			...SPEECH,
+			wordSegments: [
+				{ word: "Hello", startSec: 20, endSec: 20.5 },
+				{ word: "world", startSec: 20.5, endSec: 21 },
+			],
+		};
+		const { run } = runnerWith(async () => elsewhere);
+
+		const result = await run(TRANSCRIBE_TOOL, { projectId: "proj_1", language: "en" });
+
+		expect(result.isError).toBeUndefined();
+		expect(payload(result)).toMatchObject({ assetId: "asset_1", words: 2, captionEditsLost: 2 });
+		// Nothing was a corrected word, so that count says nothing.
+		expect(payload(result)).not.toHaveProperty("correctionsLost");
+	});
+
+	it("says how many emphasis entries a new transcription could not keep, and keeps quiet when none", async () => {
+		const base = fixtureDocument("proj_1");
+		const withEntry = documentSchema.parse({
+			...base,
+			transcripts: [
+				{
+					assetId: "asset_1",
+					language: "en",
+					segments: [
+						{
+							id: "seg_1",
+							kind: "speech",
+							startSec: 0,
+							endSec: 1,
+							text: "Hello world",
+							wordIds: ["w1", "w2"],
+						},
+					],
+					words: [
+						{ id: "w1", segmentId: "seg_1", startSec: 0, endSec: 0.5, text: "Hello" },
+						{ id: "w2", segmentId: "seg_1", startSec: 0.5, endSec: 1, text: "world" },
+					],
+					emphasis: [{ id: "e1", fromWordId: "w1", toWordId: "w2", kind: "box", suggested: false }],
+				},
+			],
+		});
+		await projects.saveProject(withEntry);
+		const elsewhere: SttTranscribeResponse = {
+			...SPEECH,
+			wordSegments: [
+				{ word: "Hello", startSec: 20, endSec: 20.5 },
+				{ word: "world", startSec: 20.5, endSec: 21 },
+			],
+		};
+		const lost = await runnerWith(async () => elsewhere).run(TRANSCRIBE_TOOL, {
+			projectId: "proj_1",
+			language: "en",
+		});
+		expect(payload(lost)).toMatchObject({ emphasisLost: 1 });
+
+		await projects.saveProject(withEntry);
+		const kept = await runnerWith(async () => SPEECH).run(TRANSCRIBE_TOOL, { projectId: "proj_1" });
+		expect(payload(kept)).not.toHaveProperty("emphasisLost");
+	});
+
+	it("says how many speech graphics a new transcription could not keep, and keeps quiet when none", async () => {
+		const base = fixtureDocument("proj_1");
+		const withEntry = documentSchema.parse({
+			...base,
+			transcripts: [
+				{
+					assetId: "asset_1",
+					language: "en",
+					segments: [
+						{
+							id: "seg_1",
+							kind: "speech",
+							startSec: 0,
+							endSec: 1,
+							text: "Hello world",
+							wordIds: ["w1", "w2"],
+						},
+					],
+					words: [
+						{ id: "w1", segmentId: "seg_1", startSec: 0, endSec: 0.5, text: "Hello" },
+						{ id: "w2", segmentId: "seg_1", startSec: 0.5, endSec: 1, text: "world" },
+					],
+					graphics: [
+						{ id: "sg_1", fromWordId: "w1", toWordId: "w2", kind: "pill", fields: { text: "x" } },
+					],
+				},
+			],
+		});
+		await projects.saveProject(withEntry);
+		const elsewhere: SttTranscribeResponse = {
+			...SPEECH,
+			wordSegments: [
+				{ word: "Hello", startSec: 20, endSec: 20.5 },
+				{ word: "world", startSec: 20.5, endSec: 21 },
+			],
+		};
+		const lost = await runnerWith(async () => elsewhere).run(TRANSCRIBE_TOOL, {
+			projectId: "proj_1",
+			language: "en",
+		});
+		expect(payload(lost)).toMatchObject({ graphicsLost: 1 });
+
+		await projects.saveProject(withEntry);
+		const kept = await runnerWith(async () => SPEECH).run(TRANSCRIBE_TOOL, { projectId: "proj_1" });
+		expect(payload(kept)).not.toHaveProperty("graphicsLost");
+	});
+
+	it("keeps quiet about caption edits when none was lost", async () => {
+		await projects.saveProject(fixtureDocument("proj_1"));
+		const { run } = runnerWith(async () => SPEECH);
+		const result = await run(TRANSCRIBE_TOOL, { projectId: "proj_1" });
+		expect(payload(result)).not.toHaveProperty("captionEditsLost");
+		expect(payload(result)).not.toHaveProperty("correctionsLost");
+	});
+
 	it("keeps a transcript without a language, and redoes it with one", async () => {
 		await projects.saveProject(fixtureDocument("proj_1"));
 		const { run, transcribe } = runnerWith(async () => SPEECH);

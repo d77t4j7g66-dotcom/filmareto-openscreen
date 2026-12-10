@@ -115,6 +115,13 @@ export const setEditorSettingsArgs = z
 		webcamLayoutPreset: z.enum(WEBCAM_LAYOUT_PRESETS),
 		webcamMaskShape: z.enum(["rectangle", "square"]),
 		webcamRoundness: bounded("webcamRoundness"),
+		webcamBorder: bounded("webcamBorder").describe(
+			"The stroke around the camera, in tenths of a percent of the frame's short side; 0 none.",
+		),
+		webcamBorderColor: z
+			.string()
+			.regex(/^#[0-9a-fA-F]{6}$/)
+			.describe("The stroke's colour, #rrggbb."),
 		webcamMirrored: z.boolean(),
 		webcamReactiveZoom: z.boolean(),
 		webcamSizePreset: bounded("webcamSizePreset").describe(
@@ -195,6 +202,8 @@ function settingsForModel(document: AxcutDocument) {
 		webcamLayoutPreset: s.webcamLayoutPreset,
 		webcamMaskShape: s.webcamMaskShape,
 		webcamRoundness: s.webcamRoundness,
+		webcamBorder: s.webcamBorder,
+		webcamBorderColor: s.webcamBorderColor,
 		webcamMirrored: s.webcamMirrored,
 		webcamReactiveZoom: s.webcamReactiveZoom,
 		webcamSizePreset: s.webcamSizePreset,
@@ -238,6 +247,8 @@ const WEBCAM_KEYS = [
 	"webcamLayoutPreset",
 	"webcamMaskShape",
 	"webcamRoundness",
+	"webcamBorder",
+	"webcamBorderColor",
 	"webcamMirrored",
 	"webcamReactiveZoom",
 	"webcamSizePreset",

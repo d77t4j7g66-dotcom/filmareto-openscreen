@@ -17,7 +17,8 @@
 //! reste juste en 720p comme en 4K, là où une constante en pixels ne vaudrait qu'à une seule
 //! résolution.
 
-/// Marge interne horizontale de la plaque, en em.
+/// Marge interne horizontale de la plaque, en em. `BOX_INSET_EM` (src/lib/ai-edition/captions/
+/// emphasis/fit.ts) en dépend, et un test TypeScript lit cette ligne : changer l'un change l'autre.
 const PAD_X_EM: f32 = 0.2;
 /// Marge interne verticale, en em. Plus serrée que l'horizontale : la hauteur de ligne
 /// apporte déjà du blanc au-dessus des capitales et sous les jambages, la largeur non.

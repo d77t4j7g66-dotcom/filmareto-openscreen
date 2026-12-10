@@ -1,0 +1,143 @@
+/* The Look block of the Captions pane: a grid of tiles, the notes under it, and the owner's own
+   looks. Free rows on the pane, no card: a tile is a button on its own, and the dark frame inside it
+   is the picture it shows, not a container.
+
+   Everything is on the 4px grid (--sp-*). The only colours that are not the app's ramp are the dark
+   frame of a specimen and the look's own letters, which are drawn inline from the look: a caption is
+   drawn over video, and video is dark whatever the theme of the app is. */
+
+.section {
+	margin: 0 var(--sp-4) var(--sp-3);
+	display: flex;
+	flex-direction: column;
+	gap: var(--sp-3);
+}
+
+/* The note of an old project, and the failure and the missing font under the tiles. */
+.note {
+	margin: 0;
+	font: 400 12px/1.5 var(--font-body);
+	color: var(--muted);
+}
+
+/* Doubts and notes are --warn, never --danger. */
+.warn {
+	color: var(--warn);
+}
+
+/* Two equal columns whatever is in them. `1fr` alone is `minmax(auto, 1fr)`: a specimen that is wider
+   than its column (a nowrap line) would widen the column, and the right tile would end past the
+   pane's edge. With a minimum of 0 the column stays its share and the specimen is clipped instead. */
+.group {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: var(--sp-2);
+}
+
+.cell {
+	position: relative;
+}
+
+.tile {
+	display: flex;
+	flex-direction: column;
+	gap: var(--sp-1);
+	width: 100%;
+	padding: 0;
+	background: transparent;
+	border: none;
+	cursor: pointer;
+	font: 500 12px var(--font-body);
+	color: var(--fg-2);
+	text-align: center;
+	/* A long name with no space in it (an own look's) wraps instead of pushing the column wider. */
+	overflow-wrap: anywhere;
+}
+
+.tile:disabled {
+	cursor: default;
+	opacity: 0.5;
+}
+
+.tile[aria-pressed="true"] {
+	color: var(--accent);
+}
+
+/* The frame a specimen is drawn on. The selected tile wears the accent outline the old tiles had. */
+.ground {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	aspect-ratio: 16 / 9;
+	padding: 0 var(--sp-2);
+	overflow: hidden;
+	border-radius: var(--r-md);
+	background: #16171d;
+	outline: 1px solid var(--border);
+}
+
+.tile[aria-pressed="true"] .ground {
+	outline: 2px solid var(--accent);
+	outline-offset: 1px;
+}
+
+/* The sample line, in the look's font, colour, case and plate (set inline from the look). */
+.specimen {
+	display: inline-block;
+	max-width: 100%;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	line-height: 1.25;
+}
+
+/* The delete button of an own look, in the corner of its frame. */
+.delete {
+	position: absolute;
+	top: var(--sp-1);
+	right: var(--sp-1);
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 20px;
+	height: 20px;
+	padding: 0;
+	border: none;
+	border-radius: var(--r-pill);
+	background: var(--overlay-dark);
+	color: #fff;
+	cursor: pointer;
+}
+
+.delete:hover {
+	background: rgba(22, 23, 29, 0.75);
+}
+
+.subLabel {
+	font: 500 var(--fs-app-sm) var(--font-body);
+	color: var(--muted);
+}
+
+.apply {
+	display: flex;
+	flex-direction: column;
+	align-items: flex-start;
+	gap: var(--sp-1);
+}
+
+.saveRow {
+	display: flex;
+	gap: var(--sp-1);
+}
+
+.name {
+	flex: 1;
+	min-width: 0;
+	height: 32px;
+	padding: 0 var(--sp-3);
+	border-radius: var(--r-sm);
+	border: 1px solid var(--border);
+	background: var(--surface-2);
+	color: var(--fg);
+	font: 500 12.5px var(--font-body);
+}

@@ -1,4 +1,6 @@
 import { BrowserWindow, ipcMain, shell } from "electron";
+import { checkMyLook, isLookId } from "../../src/lib/ai-edition/looks/mine";
+import type { Look } from "../../src/lib/ai-edition/looks/model";
 import type { AiEditionChatEvent } from "../../src/native/contracts";
 import {
 	NATIVE_BRIDGE_CHANNEL,
@@ -13,6 +15,7 @@ import {
 import { type ChatEventSink, deleteProjectChat } from "../ai-edition/chat-service";
 import type { DocumentService } from "../ai-edition/document-service";
 import { StylePresetError, type StylePresetService } from "../ai-edition/style-preset-service";
+import { type LooksStore, LooksStoreError } from "../looks/looksStore";
 import { isValidMcpPort } from "../mcp/mcp-settings-store";
 import { resolveFfmpeg } from "../media/audioPeaks";
 import {
@@ -68,6 +71,12 @@ export interface NativeBridgeContext {
 	getRecordingsTrash?: () => AiEditionServiceOptions["recordings"];
 	/** The one shared style preset service — it serialises writes per instance. */
 	getStylePresets: () => StylePresetService;
+	/**
+	 * The one shared store of the owner's own looks (`looks.json`; it serialises writes per
+	 * instance). Optional, like `getRecordingsTrash`: the `looks` domain answers `UNAVAILABLE` without
+	 * it, and a context built for another purpose need not carry one.
+	 */
+	getLooks?: () => LooksStore;
 	getAiEditionLlmConfig: () => import("../ai-edition/llm-config-store").LlmConfigStore;
 	/** The local MCP server's controller. Absent in the headless CLI. */
 	getMcpController?: () => import("../mcp/mcp-controller").McpController;
@@ -173,6 +182,29 @@ function redactPaths(message: string): string {
 	return message
 		.replace(/[A-Za-z]:\\(?:[^\\/:*?"<>|\r\n]+\\)*([^\\/:*?"<>|\r\n]*)/g, "…\\$1")
 		.replace(/\/(?:[^/\0\s'"]+\/)+([^/\0\s'"]*)/g, "…/$1");
+}
+
+/** The most a look may weigh as JSON. One is about 4 KB; the rest is room for a long `fx`. */
+const LOOK_PAYLOAD_MAX_BYTES = 64 * 1024;
+
+/** What is wrong with the payload of `looks/save`, or the look checked and ready for the store. */
+function lookPayload(payload: unknown): { look: Look } | { refused: string } {
+	const look = (payload as { look?: unknown } | null | undefined)?.look;
+	if (typeof look !== "object" || look === null || Array.isArray(look)) {
+		return { refused: "Saving a look needs { look }." };
+	}
+	let json: string;
+	try {
+		json = JSON.stringify(look);
+	} catch {
+		// What cannot be written as JSON (a BigInt, a cycle) is not a look.
+		return { refused: "That is not a look this version can read." };
+	}
+	if (Buffer.byteLength(json, "utf8") > LOOK_PAYLOAD_MAX_BYTES) {
+		return { refused: "That look is too big to be one." };
+	}
+	const checked = checkMyLook(look);
+	return checked.ok ? { look: checked.look } : { refused: checked.reason };
 }
 
 function isBridgeRequest(value: unknown): value is NativeBridgeRequest {
@@ -383,6 +415,12 @@ export function registerNativeBridgeHandlers(context: NativeBridgeContext) {
 							// camera-background control before any preview exists.
 							return createSuccessResponse(requestId, {
 								support: compositorViewService.probeSegmentation(),
+							});
+						case "fontsInstalled":
+							// The Captions pane asks which fonts of a look the compositor can draw. The
+							// payload comes over IPC, so the service checks what it is.
+							return createSuccessResponse(requestId, {
+								installed: compositorViewService.fontsInstalled(request.payload?.names),
 							});
 						case "segmentFrame":
 							return createSuccessResponse(requestId, {
@@ -804,14 +842,10 @@ export function registerNativeBridgeHandlers(context: NativeBridgeContext) {
 								requestId,
 								await aiEditionService.captionsRead(request.payload.words),
 							);
-						case "captions.translate":
+						case "captions.checkSpelling":
 							return createSuccessResponse(
 								requestId,
-								await aiEditionService.captionsTranslate({
-									segments: request.payload.segments,
-									targetLanguage: request.payload.targetLanguage,
-									sourceLanguage: request.payload.sourceLanguage,
-								}),
+								await aiEditionService.checkSpelling(request.payload.words),
 							);
 						default:
 							return createErrorResponse(
@@ -869,6 +903,39 @@ export function registerNativeBridgeHandlers(context: NativeBridgeContext) {
 					}
 				}
 
+				case "looks": {
+					const action = request.action as string;
+					if (!context.getLooks) {
+						return createErrorResponse(requestId, "UNAVAILABLE", "Own looks are not available.");
+					}
+					const looks = context.getLooks();
+					switch (request.action) {
+						case "list":
+							return createSuccessResponse(requestId, await looks.list());
+						case "save": {
+							// The store checks again; this answers a bad request at the door, not as a failure.
+							const asked = lookPayload(request.payload);
+							if ("refused" in asked) {
+								return createErrorResponse(requestId, "INVALID_REQUEST", asked.refused);
+							}
+							return createSuccessResponse(requestId, await looks.save(asked.look));
+						}
+						case "delete": {
+							const id = (request.payload as { id?: unknown } | null | undefined)?.id;
+							if (!isLookId(id)) {
+								return createErrorResponse(requestId, "INVALID_REQUEST", "That is not a look id.");
+							}
+							return createSuccessResponse(requestId, await looks.remove(id));
+						}
+						default:
+							return createErrorResponse(
+								requestId,
+								"UNSUPPORTED_ACTION",
+								`Unsupported looks action: ${action}`,
+							);
+					}
+				}
+
 				default:
 					return createErrorResponse(
 						requestId,
@@ -899,6 +966,10 @@ export function registerNativeBridgeHandlers(context: NativeBridgeContext) {
 					error.code === "INVALID_ID" ? "INVALID_REQUEST" : error.code,
 					redactPaths(error.message),
 				);
+			}
+			// A look the store refuses, or a store that is full, is a bad request, not a crash.
+			if (error instanceof LooksStoreError) {
+				return createErrorResponse(requestId, "INVALID_REQUEST", redactPaths(error.message));
 			}
 			if (domain === "presets" && error instanceof TypeError) {
 				return createErrorResponse(requestId, "INVALID_REQUEST", redactPaths(error.message));

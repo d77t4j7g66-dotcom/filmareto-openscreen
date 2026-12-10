@@ -36,6 +36,7 @@ import { ChatPersistence } from "./chat-persistence";
 import type { CursorTelemetryReader } from "./deep-agent/service";
 import type { DocumentService } from "./document-service";
 import type { LlmConfigStore } from "./llm-config-store";
+import type { LooksRuntime } from "./look-tools";
 import { PROVIDER_DEFINITIONS } from "./provider-registry";
 
 const sessionsByProject = new Map<string, Map<string, ChatSession>>();
@@ -322,6 +323,8 @@ export interface ChatRunEnv {
 	cameraSegmentation?: () => SegmentationSupport;
 	/** The compositor's check of an agent-written effect's WGSL. */
 	checkShaderEffect?: ShaderEffectChecker;
+	/** The owner's own looks (the store in the main process), for the caption tools. */
+	looks?: LooksRuntime;
 	/** Runtime-only model retry override used by bounded measurement harnesses. */
 	maxRetries?: number;
 	/** Run the turn on the user's Claude plan (`claude-subscription.ts`). */
@@ -527,6 +530,7 @@ export async function runChat(
 					cursor: env.cursor,
 					cameraSegmentation: env.cameraSegmentation,
 					checkShaderEffect: env.checkShaderEffect,
+					looks: env.looks,
 				});
 			})();
 

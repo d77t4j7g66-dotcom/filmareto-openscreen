@@ -273,7 +273,13 @@
 .cameraPreview {
 	display: flex;
 	width: 100%;
-	aspect-ratio: 16 / 9;
+	/* The camera's own shape (--cam-aspect, set once the camera says what it delivers); 16:9
+	   until then, and for the fallback box, which never gets the property. */
+	aspect-ratio: var(--cam-aspect, 16 / 9);
+	/* What 16:9 comes to in this panel (360px less 2 x 6px of padding, times 9/16). A portrait
+	   camera is held to it, instead of growing as tall as it is wide inside a panel that
+	   scrolls at 470px. */
+	max-height: 196px;
 	margin-top: 6px;
 	align-items: center;
 	justify-content: center;
@@ -282,6 +288,91 @@
 	object-fit: cover;
 	/* The preview is a mirror of the user, so flip it like every other self-view. */
 	transform: scaleX(-1);
+}
+
+/* The preview box: the shape of the picture as turned, in the same size cap as above. The video
+   is laid over it (a percentage height does not resolve in a box whose height is only an aspect
+   ratio under a cap), so a turned picture can be laid out the other way round inside. */
+.cameraPreviewFrame {
+	position: relative;
+	width: 100%;
+	aspect-ratio: var(--cam-aspect, 16 / 9);
+	max-height: 196px;
+	margin-top: 6px;
+	border-radius: 10px;
+	background: #0d1014;
+	overflow: hidden;
+}
+
+/* A quarter turn swaps the video's sides, which are then the frame's, turned: the frame is the
+   size the turned video's units are read in. */
+.cameraPreviewFrameQuarter {
+	container-type: size;
+}
+
+.cameraPreviewVideo {
+	position: absolute;
+	inset: 0;
+	width: 100%;
+	height: 100%;
+	object-fit: cover;
+	/* The preview is a mirror of the user, so flip it like every other self-view: the picture is
+	   turned upright first (--cam-turn, the camera's turn), then mirrored. */
+	transform: scaleX(-1) rotate(var(--cam-turn, 0deg));
+}
+
+/* Laid out as the camera delivers it (the frame's sides swapped), centred, then turned to fill
+   the frame. */
+.cameraPreviewVideoQuarter {
+	inset: auto;
+	top: 50%;
+	left: 50%;
+	width: 100cqh;
+	height: 100cqw;
+	transform: translate(-50%, -50%) scaleX(-1) rotate(var(--cam-turn, 0deg));
+}
+
+/* A portrait camera is shown whole, with bars at the sides, not cut to a 16:9 slice.
+   Landscape keeps cover: there the box is the camera's shape, give or take a sliver. */
+.cameraPreviewPortrait {
+	object-fit: contain;
+}
+
+.cameraRotateRow {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	padding: 4px 10px 0;
+}
+
+.cameraRotateButton {
+	display: inline-flex;
+	width: 32px;
+	height: 32px;
+	align-items: center;
+	justify-content: center;
+	border: none;
+	border-radius: 8px;
+	background: rgba(255, 255, 255, 0.08);
+	color: rgba(255, 255, 255, 0.85);
+	cursor: pointer;
+}
+
+.cameraRotateButton:hover:not(:disabled) {
+	background: rgba(255, 255, 255, 0.14);
+}
+
+.cameraRotateButton:disabled {
+	opacity: 0.4;
+	cursor: default;
+}
+
+.cameraRotateAngle {
+	min-width: 40px;
+	text-align: center;
+	font-size: 12px;
+	font-variant-numeric: tabular-nums;
+	color: rgba(255, 255, 255, 0.85);
 }
 
 .cameraPreviewFallback {

@@ -4,6 +4,7 @@ import { toFileUrl } from "@/components/video-editor/projectPersistence";
 import { toastText } from "@/i18n/toastText";
 import { nativeBridgeClient } from "@/native/client";
 import { placeAudioTrackInDocument } from "../document/audioTracks";
+import { withCameraRotation } from "../document/cameraRotation";
 import { createId } from "../document/ids";
 import { type Interval, replaceTimeline as replaceTimelineOp } from "../document/timeline";
 import { type AxcutAsset, type AxcutDocument, createAudioTrack, documentSchema } from "../schema";
@@ -369,6 +370,8 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
 		if (addedAsset && window.electronAPI?.findRecordingCamera) {
 			try {
 				const camera = await window.electronAPI.findRecordingCamera(addedAsset.originalPath);
+				// What the take becomes once its camera is linked and turned; it is written once, below.
+				let next: AxcutDocument = document;
 				if (camera.success && camera.webcamVideoPath) {
 					// Stamp the camera's real dimensions at link time so a new recording never
 					// needs the backfill in `useTimeline`. They decide the PiP's layout box, and
@@ -400,19 +403,35 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
 						visible: true,
 						...(camDims ?? {}),
 					};
-					const next: AxcutDocument = {
+					next = {
 						...document,
 						assets: document.assets.map((a) =>
 							a.id === addedAsset.id ? { ...a, cameraTrack: linked } : a,
 						),
 					};
-					// Only adopt the linked document if it actually reached disk -- otherwise
-					// the caller is handed a document claiming a camera link the file does not
-					// have. The store has already told the user the write failed.
-					// `history: false`: linking a camera is part of adding the asset, not an
-					// edit of its own -- and `get().document` here is still the pre-add document,
-					// so recording it would make Ctrl+Z jump back past the import.
-					if (await get().saveDocument(next, { history: false })) document = parseDocument(next);
+					// The recorder turned this camera ("Rotate camera"): the file on disk is as the
+					// camera delivered it, so the turn is stamped here, with the size (just probed
+					// from the file) turned to match. `withCameraRotation` writes both together.
+					if (camera.webcamRotation) {
+						next = withCameraRotation(next, addedAsset.id, "camera", camera.webcamRotation);
+					}
+				}
+				// The same for a take that IS the camera: it has no camera file beside it, and its
+				// own picture is the one that was turned.
+				if (camera.success && camera.screenRotation) {
+					// The recorder says it is a camera (its name or its face may not tell yet).
+					next = withCameraRotation(next, addedAsset.id, "main", camera.screenRotation, {
+						recordedAsCamera: true,
+					});
+				}
+				// Only adopt the linked document if it actually reached disk -- otherwise
+				// the caller is handed a document claiming a camera link the file does not
+				// have. The store has already told the user the write failed.
+				// `history: false`: linking a camera is part of adding the asset, not an
+				// edit of its own -- and `get().document` here is still the pre-add document,
+				// so recording it would make Ctrl+Z jump back past the import.
+				if (next !== document && (await get().saveDocument(next, { history: false }))) {
+					document = parseDocument(next);
 				}
 				// success:false just means no camera was found for this asset —
 				// the normal case for a plain imported video. Nothing to surface.

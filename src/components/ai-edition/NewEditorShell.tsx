@@ -8,6 +8,7 @@ import {
 	AUDIO_ROW_EXPANSION_PX,
 	computeAudioRowCount,
 } from "@/lib/ai-edition/document/audioTracks";
+import { rotationOfPicture } from "@/lib/ai-edition/document/cameraRotation";
 import { createId } from "@/lib/ai-edition/document/ids";
 import { prompterTextOf, scenesOf } from "@/lib/ai-edition/document/script";
 import {
@@ -69,6 +70,7 @@ import { nativeBridgeClient } from "@/native";
 import type { AiEditionProjectSummary } from "@/native/contracts";
 import { resolveVisibleClips } from "@/native/sceneDescription";
 import { useNativePlaybackSync } from "@/native/useNativePlaybackSync";
+import { AiConnectModal } from "./AiConnectModal";
 import { EditorPackageDialog } from "./EditorPackageDialog";
 import { ExportDialog } from "./ExportDialog";
 import { importProjectFile } from "./importProjectFile";
@@ -148,6 +150,8 @@ export const MAX_TIMELINE_HEIGHT_PX = 560;
 /** The Effects lane's height (`.tlLane`: 24px and a 5px margin), added while the project has an
  *  effect: the lane only shows then (`V4Timeline`). */
 export const EFFECT_LANE_EXPANSION_PX = 29;
+/** The Hooks track, shown once the project has a hook. */
+export const HOOK_LANE_EXPANSION_PX = 29;
 /** The camera zoom lane's height (the same `.tlLane`), added while it shows under the screen's. */
 export const CAMERA_ZOOM_LANE_EXPANSION_PX = 29;
 
@@ -294,6 +298,7 @@ export function NewEditorShell() {
 		[document?.audioTracks],
 	);
 	const hasEffects = (document?.shaderEffectRanges?.length ?? 0) > 0;
+	const hasHooks = (document?.annotations ?? []).some((region) => region.hook);
 	// Both zoom lanes show on a project with a screen take and a camera picture: one lane more
 	// than the base height was made for (`V4Timeline`: `zoomLanesShown`).
 	const bothZoomLanes = useMemo(() => {
@@ -303,6 +308,7 @@ export function NewEditorShell() {
 	const extraLaneHeightPx =
 		Math.max(0, audioRowCount - 1) * AUDIO_ROW_EXPANSION_PX +
 		(hasEffects ? EFFECT_LANE_EXPANSION_PX : 0) +
+		(hasHooks ? HOOK_LANE_EXPANSION_PX : 0) +
 		(bothZoomLanes ? CAMERA_ZOOM_LANE_EXPANSION_PX : 0);
 	const timelineHeightPx = Math.min(
 		MAX_TIMELINE_HEIGHT_PX,
@@ -312,11 +318,15 @@ export function NewEditorShell() {
 	const [facet, setFacet] = useState<Facet>("effects");
 	const [openProjectOpen, setOpenProjectOpen] = useState(false);
 	const [newProjectOpen, setNewProjectOpen] = useState(false);
+	const [aiConnectOpen, setAiConnectOpen] = useState(false);
 	// Crop + trim in/out both live in EditClipModal now (per-clip), reachable
 	// from the timeline (double-click / pencil icon) and the inspector's
 	// "Edit clip" rail button — a single shell-level instance instead of one
 	// mounted per trigger site.
 	const [editClipTarget, setEditClipTarget] = useState<AxcutClip | null>(null);
+	const editClipAsset = editClipTarget
+		? document?.assets.find((a) => a.id === editClipTarget.assetId)
+		: undefined;
 	const [exportOpen, setExportOpen] = useState(false);
 	const [unsavedPrompt, setUnsavedPrompt] = useState<{
 		action: "close" | "new" | "open" | "record";
@@ -1722,6 +1732,7 @@ export function NewEditorShell() {
 						: {}),
 					export: handleExport,
 					openSettings: handleOpenSettings,
+					connectAi: () => setAiConnectOpen(true),
 					renameProject: handleRenameProject,
 					toggleChat: () => setChatOpen((v) => !v),
 					showAbout: handleShowAbout,
@@ -1841,6 +1852,7 @@ export function NewEditorShell() {
 								clips={tl.clips}
 								onEditClip={setEditClipTarget}
 								transcriptProps={transcriptProps}
+								enqueueTimelineWrite={enqueueTimelineWrite}
 							/>
 						</>
 					) : mode === "media" ? (
@@ -1908,6 +1920,7 @@ export function NewEditorShell() {
 			) : null}
 
 			{/* Modals */}
+			<AiConnectModal open={aiConnectOpen} onClose={() => setAiConnectOpen(false)} />
 			<OpenProjectModal
 				open={openProjectOpen}
 				onClose={() => setOpenProjectOpen(false)}
@@ -1949,6 +1962,8 @@ export function NewEditorShell() {
 						: null
 				}
 				videoSources={videoSources}
+				// The crop is drawn on the picture as it shows: a take that is its own camera may be turned.
+				rotation={editClipAsset ? rotationOfPicture(editClipAsset, "main") : 0}
 				onApply={(sStart, sEnd, cropRegion) => {
 					if (!editClipTarget) return;
 					const clipId = editClipTarget.id;

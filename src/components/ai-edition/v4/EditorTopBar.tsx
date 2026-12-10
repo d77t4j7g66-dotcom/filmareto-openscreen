@@ -11,6 +11,7 @@ import {
 	Package as PackageIcon,
 	PackageOpen,
 	PanelLeft,
+	Plug,
 	Redo2,
 	RefreshCw,
 	Save,
@@ -41,6 +42,8 @@ export interface TopBarActions {
 	exportForResolve?: () => void;
 	export: () => void;
 	openSettings: () => void;
+	/** "Connect AI": the user's own AI app and the AI Workspace folder. */
+	connectAi?: () => void;
 	renameProject: (title: string) => void;
 	toggleChat: () => void;
 	showAbout: () => void;
@@ -453,6 +456,17 @@ function AppMenu({ actions }: { actions: TopBarActions }) {
 						</button>
 					) : null}
 					<div className={styles.appMenuSep} aria-hidden />
+					{actions.connectAi ? (
+						<button
+							type="button"
+							role="menuitem"
+							className={styles.appMenuRow}
+							onClick={run(actions.connectAi)}
+						>
+							<Plug size={15} />
+							{tEditor("aiConnect.menu")}
+						</button>
+					) : null}
 					<button
 						type="button"
 						role="menuitem"

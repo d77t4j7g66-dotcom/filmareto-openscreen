@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
 	DEFAULT_WEBCAM_QUALITY,
+	fitPortraitCamera,
 	WEBCAM_QUALITY_IDS,
 	WEBCAM_QUALITY_PRESETS,
 	WEBCAM_TARGET_FRAME_RATE,
@@ -20,6 +21,41 @@ describe("webcamVideoConstraints", () => {
 		expect(webcamVideoConstraints(undefined, "1080p")).toMatchObject({
 			width: { ideal: 1920 },
 			height: { ideal: 1080 },
+		});
+	});
+
+	it("swaps the ideal size for a camera held upright", () => {
+		expect(webcamVideoConstraints(undefined, "1080p", true)).toMatchObject({
+			width: { ideal: 1080 },
+			height: { ideal: 1920 },
+		});
+		expect(webcamVideoConstraints(undefined, "2160p", true)).toMatchObject({
+			width: { ideal: 2160 },
+			height: { ideal: 3840 },
+		});
+	});
+
+	it("leaves the size as it was when portrait is false or omitted", () => {
+		expect(webcamVideoConstraints(undefined, "1080p", false)).toEqual(
+			webcamVideoConstraints(undefined, "1080p"),
+		);
+		expect(webcamVideoConstraints(undefined, "1080p", false)).toMatchObject({
+			width: { ideal: 1920 },
+			height: { ideal: 1080 },
+		});
+	});
+
+	it("keeps a portrait size negotiable, the device and the frame rate as they were", () => {
+		const constraints = webcamVideoConstraints("camera-7", "1440p", true);
+
+		expect(constraints.width).not.toHaveProperty("exact");
+		expect(constraints.height).not.toHaveProperty("exact");
+		expect(constraints.width).not.toHaveProperty("min");
+		expect(constraints.height).not.toHaveProperty("min");
+		expect(constraints.deviceId).toEqual({ exact: "camera-7" });
+		expect(constraints.frameRate).toEqual({
+			ideal: WEBCAM_TARGET_FRAME_RATE,
+			max: WEBCAM_TARGET_FRAME_RATE,
 		});
 	});
 
@@ -133,5 +169,70 @@ describe("webcamBitrateForStream", () => {
 		expect(webcamBitrateForStream({ getVideoTracks: () => [] } as unknown as MediaStream)).toBe(
 			webcamBitrateFor(undefined, undefined),
 		);
+	});
+});
+
+describe("fitPortraitCamera", () => {
+	/** A stream with one video track whose capabilities say `caps` (or throw). */
+	function streamWith(caps: (() => unknown) | undefined) {
+		const track = {
+			kind: "video",
+			applyConstraints: vi.fn(async (_constraints?: MediaTrackConstraints) => undefined),
+			...(caps ? { getCapabilities: caps } : {}),
+		};
+		const stream = { getVideoTracks: () => [track] } as unknown as MediaStream;
+		return { stream, track };
+	}
+
+	it("asks a camera that only delivers portrait for the upright size of the preset", async () => {
+		// A DJI Pocket 4P: 1080x1920 at most.
+		const { stream, track } = streamWith(() => ({
+			width: { min: 1, max: 1080 },
+			height: { min: 1, max: 1920 },
+		}));
+		await fitPortraitCamera(stream, "1080p");
+		expect(track.applyConstraints).toHaveBeenCalledTimes(1);
+		expect(track.applyConstraints).toHaveBeenCalledWith(
+			webcamVideoConstraints(undefined, "1080p", true),
+		);
+		expect(track.applyConstraints.mock.calls[0][0]).toMatchObject({
+			width: { ideal: 1080 },
+			height: { ideal: 1920 },
+		});
+	});
+
+	it("leaves a landscape camera, and a square one, exactly as it was opened", async () => {
+		for (const caps of [
+			{ width: { max: 3840 }, height: { max: 2160 } },
+			{ width: { max: 1920 }, height: { max: 1920 } },
+		]) {
+			const { stream, track } = streamWith(() => caps);
+			await fitPortraitCamera(stream, "2160p");
+			expect(track.applyConstraints).not.toHaveBeenCalled();
+		}
+	});
+
+	it("does nothing, and throws nothing, where the capabilities cannot be read", async () => {
+		for (const caps of [
+			undefined,
+			() => {
+				throw new Error("not supported");
+			},
+			() => ({}),
+			() => ({ width: { max: 1080 } }),
+		]) {
+			const { stream, track } = streamWith(caps);
+			await expect(fitPortraitCamera(stream, "1080p")).resolves.toBeUndefined();
+			expect(track.applyConstraints).not.toHaveBeenCalled();
+		}
+	});
+
+	it("keeps the stream it has when the camera refuses the upright size", async () => {
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+		const { stream, track } = streamWith(() => ({ width: { max: 1080 }, height: { max: 1920 } }));
+		track.applyConstraints.mockRejectedValueOnce(new Error("OverconstrainedError"));
+		await expect(fitPortraitCamera(stream, "1080p")).resolves.toBeUndefined();
+		expect(warn).toHaveBeenCalled();
+		warn.mockRestore();
 	});
 });

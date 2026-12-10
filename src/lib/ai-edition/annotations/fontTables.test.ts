@@ -28,6 +28,17 @@ const style = (
 });
 
 describe("readFontMetrics", () => {
+	it("reads the ascent, descent and cap height", () => {
+		const read = (file: string) => {
+			const font = readFontMetrics(readFileSync(path.join(FONTS, "fonts", file)));
+			if (!font) throw new Error(`${file} unreadable`);
+			return [font.unitsPerEm, font.ascent, font.descent, font.capHeight];
+		};
+		expect(read("GeologicaBlack-Regular.ttf")).toEqual([2000, 1950, 550, 1400]);
+		expect(read("SyneExtraBold-Regular.ttf")).toEqual([1000, 925, 275, 650]);
+		expect(read("LTRemarkBlackItalic-Regular.otf")).toEqual([1000, 762, 238, 700]);
+	});
+
 	it("reads every shipped font", () => {
 		for (const family of TEXT_FONT_FAMILIES) {
 			for (const weight of ["normal", "bold"] as const) {
@@ -95,6 +106,9 @@ describe("measureWithFontTables", () => {
 		const truncated: FontMetrics = {
 			unitsPerEm: 1000,
 			lineHeight: 1200,
+			ascent: 1000,
+			descent: 200,
+			capHeight: 700,
 			advanceOf: () => {
 				throw new RangeError("Offset is outside the bounds of the DataView");
 			},

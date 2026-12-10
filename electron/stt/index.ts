@@ -1,5 +1,6 @@
 import path from "node:path";
 import { app, type IpcMain, net } from "electron";
+import { AppSettingsStore } from "../app-settings";
 import { planChunks } from "./chunking";
 import { extractMono16kPcm } from "./extractAudio";
 import {
@@ -8,6 +9,7 @@ import {
 	ensureAligner,
 	ensureModels,
 	modelPaths,
+	type WhisperSize,
 } from "./modelManager";
 import type {
 	SttPhraseSegment,
@@ -35,6 +37,15 @@ import { WhisperServerManager } from "./whisperServer";
  *
  * Status events fan out to every attached sink so the renderer can drive its
  * "loading model" / "transcribing" indicator.
+ *
+ * Which whisper file the server holds (`WhisperSize`) is the user's choice, read when a
+ * transcription STARTS (`readModelSize`) and never in the middle of one: the first
+ * transcription under another size downloads that file if it is missing (the existing model
+ * progress) and replaces the server. There is one server, never one per model, and it is
+ * replaced only once no transcription is using the one it has. The download blocks only the
+ * transcriptions that want that size (the loaded model keeps serving), ends on Cancel, on quit
+ * and when no byte arrives for `MODEL_STALL_MS`, and a failure of the larger model says what to
+ * do about it.
  *
  * Why chunked rather than one request: a 30-minute recording took ~10 minutes
  * in a single `/inference` call — no progress to show, no way to recover from a
@@ -104,15 +115,64 @@ export interface SttManagerInitOptions {
 	modelsBaseDir?: string;
 }
 
+/** A whisper file on its way in; see `SttManager.downloads`. */
+interface ModelDownload {
+	promise: Promise<void>;
+	controller: AbortController;
+	/** Cancelled or quit: no new caller joins it, and a new one starts once this has unwound. */
+	aborted: boolean;
+}
+
+/**
+ * What the user reads when the larger model cannot be brought in or started. It names the switch
+ * that fixes it (the screen it is on is the captions settings), since this is the one failure the
+ * user has a way out of; the cause goes to the log.
+ */
+const LARGER_MODEL_FAILED =
+	'Could not load the larger model. Turn off "Larger model" in the captions settings to use the standard one.';
+
+export interface SttManagerOptions {
+	/**
+	 * The whisper size to transcribe with, asked at the moment a transcription starts. The app
+	 * passes its stored preference (`getSttManager`); without one the manager uses `small`.
+	 */
+	readModelSize?: () => WhisperSize;
+}
+
+/** The size the app's stored preference holds right now; a local file read, so it is always current. */
+function readStoredModelSize(): WhisperSize {
+	return new AppSettingsStore(app.getPath("userData")).getSnapshot().transcriptionModel;
+}
+
 export class SttManager {
 	private readonly server = new WhisperServerManager();
 	private shuttingDown = false;
 	private modelsBaseDir: string | null = null;
 	private readonly statusSinks = new Set<(event: SttStatusEvent) => void>();
-	private initPromise: Promise<void> | null = null;
-	/** Kept from `prepare()` so a chunk retry can respawn a helper that died mid-run. */
+	private readonly readModelSize: () => WhisperSize;
+	/** The size the server holds; null before the first start and after a swap that failed. */
+	private loadedSize: WhisperSize | null = null;
+	/** Transcriptions between taking the model and finishing: the model is not swapped under them. */
+	private users = 0;
+	private readonly idleWaiters: Array<() => void> = [];
+	/**
+	 * The files on their way in, one per size, shared by every transcription that needs that size.
+	 * A download blocks only those: a transcription that wants the size already loaded runs on it.
+	 */
+	private readonly downloads = new Map<WhisperSize, ModelDownload>();
+	/**
+	 * The server being replaced (stopped, started with another model), if any. It waits for the
+	 * running transcriptions, and while it is pending nobody takes the old model, so it cannot be
+	 * starved. Callers that need its size wait for it; callers that need the other one look again.
+	 */
+	private swap: { size: WhisperSize; promise: Promise<void> } | null = null;
+	/** Kept from `switchTo()` so a chunk retry can respawn a helper that died mid-run. */
 	private modelPath: string | null = null;
 	private vadModelPath: string | null = null;
+
+	constructor(options: SttManagerOptions = {}) {
+		this.readModelSize = options.readModelSize ?? (() => "small");
+	}
 	/**
 	 * Bumped by `cancel()`. The chunk loop compares it against the value it
 	 * captured on entry, so a cancel that lands after a new run started cannot
@@ -219,31 +279,108 @@ export class SttManager {
 		this.cancelEpoch++;
 		this.extraction?.abort();
 		for (const download of this.alignerDownloads.values()) download.abort(cancelledError());
+		// Every file on its way in: whoever is waiting for one was started before this Cancel, so
+		// there is no run left that wants it. One that starts after this waits for the old download
+		// to unwind (so its partial file is gone) and begins its own.
+		for (const download of this.downloads.values()) {
+			download.aborted = true;
+			download.controller.abort(cancelledError());
+		}
 	}
 
 	/**
-	 * Run all one-time setup; cheap to call repeatedly — the `initPromise`
-	 * means the second caller just awaits the same completion.
+	 * Make sure the server holds the model the user has chosen now (downloading and starting it
+	 * when it does not), without keeping it for anyone. Cheap to call repeatedly: when the right
+	 * model is loaded it returns at once.
 	 */
 	init(options: SttManagerInitOptions = {}): Promise<void> {
 		if (this.shuttingDown) return Promise.reject(cancelledError());
 		if (options.statusSink) this.addStatusSink(options.statusSink);
 		if (options.modelsBaseDir) this.modelsBaseDir = options.modelsBaseDir;
-		if (!this.initPromise) {
-			// A REJECTED init must not be cached. `prepare()` downloads a 264 MB
-			// model on first run, and caching its rejection meant one dropped
-			// connection poisoned the whole app session: every later transcription
-			// — including the retry the UI offers, and every remaining asset in the
-			// auto-transcription queue — awaited the same stale rejection and failed
-			// in milliseconds, with no way back short of quitting the app.
-			// Reconnecting the network changed nothing. Clearing the slot on failure
-			// makes the next attempt a real attempt.
-			this.initPromise = this.prepare().catch((error) => {
-				this.initPromise = null;
-				throw error;
+		return this.ensureLoaded(this.readModelSize());
+	}
+
+	/**
+	 * Take the server for one transcription under `size`: wait for the model to be loaded when it
+	 * is not, then count as a user of it until the returned function is called. The last check and
+	 * the count are in one synchronous step, so a swap can never slip in between "the right model is
+	 * loaded" and "this run holds it": one that did is seen by the check and waited for.
+	 */
+	private async lease(size: WhisperSize): Promise<() => void> {
+		do {
+			await this.ensureLoaded(size);
+		} while (this.loadedSize !== size || this.swap);
+		this.users++;
+		let released = false;
+		return () => {
+			if (released) return;
+			released = true;
+			this.users--;
+			if (this.users === 0) for (const wake of this.idleWaiters.splice(0)) wake();
+		};
+	}
+
+	/**
+	 * Bring the server to `size`, in two steps that block different people:
+	 *  1. `fileReady`: the file is on disk. This blocks only whoever wants a size that is not
+	 *     loaded; the loaded model keeps serving, however long a download takes.
+	 *  2. `switchTo`: the server is stopped and started with it. It waits for the running
+	 *     transcriptions and is the only step that makes a caller for the old size wait.
+	 *
+	 * A REJECTED step must not be cached. Loading a model downloads 264 or 540 MB on first use, and
+	 * caching its rejection meant one dropped connection poisoned the whole app session: every later
+	 * transcription — including the retry the UI offers, and every remaining asset in the
+	 * auto-transcription queue — awaited the same stale rejection and failed in milliseconds, with no
+	 * way back short of quitting the app. Both slots are cleared whatever happens, so the next
+	 * attempt is a real attempt.
+	 */
+	private async ensureLoaded(size: WhisperSize): Promise<void> {
+		while (this.loadedSize !== size || this.swap) {
+			if (this.shuttingDown) throw cancelledError();
+			const swap = this.swap;
+			if (swap) {
+				// Its failure is its own size's: a caller for the other size looks again, and finds
+				// the server empty rather than a message about a model it never asked for.
+				try {
+					await swap.promise;
+				} catch (error) {
+					if (swap.size === size) throw error;
+				}
+				continue;
+			}
+			await this.fileReady(size);
+			// While the file came in, someone may have loaded this size, or started a swap.
+			if (this.swap || this.loadedSize === size) continue;
+			const promise = this.switchTo(size).finally(() => {
+				this.swap = null;
 			});
+			this.swap = { size, promise };
+			await promise;
 		}
-		return this.initPromise;
+		if (this.shuttingDown) throw cancelledError();
+	}
+
+	/** The file of `size` is on disk; one download for everyone who needs it. */
+	private async fileReady(size: WhisperSize): Promise<void> {
+		let download = this.downloads.get(size);
+		while (download?.aborted) {
+			// Cancelled: let it unwind first, so its partial file is gone before a new one starts.
+			await download.promise.catch(() => undefined);
+			download = this.downloads.get(size);
+		}
+		if (!download) {
+			const controller = new AbortController();
+			const started: ModelDownload = {
+				controller,
+				aborted: false,
+				promise: this.fetchModel(size, controller.signal).finally(() => {
+					if (this.downloads.get(size) === started) this.downloads.delete(size);
+				}),
+			};
+			this.downloads.set(size, started);
+			download = started;
+		}
+		await download.promise;
 	}
 
 	private getModelsDir(): string {
@@ -252,26 +389,73 @@ export class SttManager {
 		return this.modelsBaseDir;
 	}
 
-	private async prepare(): Promise<void> {
-		const modelsDir = this.getModelsDir();
+	/**
+	 * Fetch and verify the file of `size` with the existing model progress. It ends when `signal`
+	 * aborts (Cancel, quit) and when no byte arrives for `MODEL_STALL_MS`, removing the partial file
+	 * either way.
+	 */
+	private async fetchModel(size: WhisperSize, signal: AbortSignal): Promise<void> {
 		this.emit({ phase: "model", model: "whisper", downloadedBytes: 0, totalBytes: 0 });
-		await ensureModels({
-			baseDir: modelsDir,
-			fetcher: fetchThroughChromium,
-			onProgress: (event) => {
-				this.emit({
-					phase: "model",
-					model: event.id,
-					downloadedBytes: event.downloadedBytes,
-					totalBytes: event.totalBytes,
-				});
-			},
-		});
+		try {
+			await ensureModels({
+				baseDir: this.getModelsDir(),
+				size,
+				signal,
+				fetcher: fetchThroughChromium,
+				onProgress: (event) => {
+					this.emit({
+						phase: "model",
+						model: event.id,
+						downloadedBytes: event.downloadedBytes,
+						totalBytes: event.totalBytes,
+					});
+				},
+			});
+		} catch (error) {
+			throw this.loadFailure(size, error);
+		}
+		if (this.shuttingDown) throw cancelledError();
+	}
+
+	/**
+	 * What a failed load of `size` reports. A Cancel and a quit stay what they are, the standard
+	 * model keeps the engine's own message, and the larger one — optional, so the one with a way out —
+	 * says what to do; the cause is attached and logged.
+	 */
+	private loadFailure(size: WhisperSize, error: unknown): unknown {
+		if (this.shuttingDown) return cancelledError();
+		if (size !== "medium" || (error instanceof Error && error.name === "AbortError")) return error;
+		console.warn(
+			`[stt] could not load the larger model: ${error instanceof Error ? error.message : String(error)}`,
+		);
+		return Object.assign(new Error(LARGER_MODEL_FAILED), { cause: error });
+	}
+
+	private async whenIdle(): Promise<void> {
+		while (this.users > 0) {
+			await new Promise<void>((resolve) => this.idleWaiters.push(resolve));
+		}
+	}
+
+	/**
+	 * Replace the server that holds the other model with one that holds `size` (its file is on
+	 * disk). It waits until no transcription is using the old one, so a run is never cut off by a
+	 * preference changed after it began, and `modelPath` moves to the new file at that same
+	 * moment, so a chunk retry of a run that is still going respawns the model that run started with.
+	 */
+	private async switchTo(size: WhisperSize): Promise<void> {
+		await this.whenIdle();
 		if (this.shuttingDown) throw cancelledError();
 
-		const paths = modelPaths(modelsDir);
+		const paths = modelPaths(this.getModelsDir(), size);
 		this.modelPath = paths.whisper;
 		this.vadModelPath = paths["silero-vad"];
+		if (this.loadedSize !== null && this.loadedSize !== size) {
+			// Nothing is loaded from here until the new server is up: a failed start leaves the
+			// next transcription to load again, whichever size it asks for.
+			this.loadedSize = null;
+			await this.server.stop();
+		}
 		try {
 			await this.server.start({
 				modelPath: paths.whisper,
@@ -279,12 +463,13 @@ export class SttManager {
 			});
 		} catch (error) {
 			if (this.shuttingDown) throw cancelledError();
-			throw error;
+			throw this.loadFailure(size, error);
 		}
 		if (this.shuttingDown) {
 			await this.server.shutdown();
 			throw cancelledError();
 		}
+		this.loadedSize = size;
 		this.emit({ phase: "transcribe" });
 	}
 
@@ -352,9 +537,23 @@ export class SttManager {
 	}
 
 	async transcribe(req: SttTranscribeRequest): Promise<SttTranscribeResponse> {
-		await this.init();
-
+		// The choice is read here, as the run starts: the one the user made since the last run counts,
+		// and one made while this runs is for the next.
+		//
+		// The epoch is taken BEFORE the lease: waiting for a download or for the server is part of
+		// this run, and a Cancel that lands there is one this run was started before. Without that,
+		// the run went on in full once the model arrived.
 		const epoch = this.cancelEpoch;
+		const release = await this.lease(this.readModelSize());
+		try {
+			if (this.cancelEpoch !== epoch) throw cancelledError();
+			return await this.run(req, epoch);
+		} finally {
+			release();
+		}
+	}
+
+	private async run(req: SttTranscribeRequest, epoch: number): Promise<SttTranscribeResponse> {
 		this.alignersFailed.clear();
 		// Extraction is part of the run, and on a long file it is the part the user used
 		// to watch the editor freeze through. Doing it here means the renderer hands over
@@ -532,7 +731,7 @@ let sttShuttingDown = false;
 /** Lazy singleton for the IPC layer; processes one transcription at a time. */
 export function getSttManager(): SttManager {
 	if (sttShuttingDown) throw cancelledError();
-	if (!singleton) singleton = new SttManager();
+	if (!singleton) singleton = new SttManager({ readModelSize: readStoredModelSize });
 	return singleton;
 }
 

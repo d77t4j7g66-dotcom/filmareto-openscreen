@@ -1,0 +1,82 @@
+[
+	{
+		"space": "frame",
+		"verticalAlign": "bottom",
+		"id": "caption-0",
+		"startMs": 0,
+		"endMs": 1200,
+		"type": "text",
+		"content": "SO TODAY WE",
+		"position": {
+			"x": 16.665,
+			"y": 50
+		},
+		"size": {
+			"width": 66.67,
+			"height": 12.5
+		},
+		"style": {
+			"color": "#000000",
+			"backgroundColor": "transparent",
+			"fontSize": 30,
+			"fontFamily": "Geologica Black",
+			"fontWeight": "normal",
+			"fontStyle": "normal",
+			"textDecoration": "none",
+			"textAlign": "center",
+			"textAnimation": "fade"
+		},
+		"zIndex": 100000,
+		"fx": {
+			"linePlate": {
+				"color": "#FFFFFF",
+				"radiusEm": 0.41,
+				"padXEm": 0.56,
+				"padYEm": 0.38
+			}
+		},
+		"fontFallback": "Geologica Black",
+		"animationMs": 266.7,
+		"animationOutMs": 0
+	},
+	{
+		"space": "frame",
+		"verticalAlign": "bottom",
+		"id": "caption-1",
+		"startMs": 1200,
+		"endMs": 3400,
+		"type": "text",
+		"content": "RECORD THE SCREEN",
+		"position": {
+			"x": 16.665,
+			"y": 50
+		},
+		"size": {
+			"width": 66.67,
+			"height": 12.5
+		},
+		"style": {
+			"color": "#000000",
+			"backgroundColor": "transparent",
+			"fontSize": 30,
+			"fontFamily": "Geologica Black",
+			"fontWeight": "normal",
+			"fontStyle": "normal",
+			"textDecoration": "none",
+			"textAlign": "center",
+			"textAnimation": "fade"
+		},
+		"zIndex": 100001,
+		"fx": {
+			"linePlate": {
+				"color": "#FFFFFF",
+				"radiusEm": 0.41,
+				"padXEm": 0.56,
+				"padYEm": 0.38
+			}
+		},
+		"fontFallback": "Geologica Black",
+		"animationMs": 266.7,
+		"animationOutMs": 200
+	}
+]

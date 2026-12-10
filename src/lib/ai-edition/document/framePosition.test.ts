@@ -199,6 +199,114 @@ describe("framePositionTarget", () => {
 		expect(framePositionTarget(d, d.timeline.clips[0])?.key).toBe("webcamCoverPan");
 	});
 
+	describe("which way the camera's cut can be moved", () => {
+		const axesOf = (camera: { width: number; height: number }, aspectRatio: string) => {
+			const d = doc([screenTake("s1", camera)], [clip("c1", "s1")], { aspectRatio });
+			return framePositionTarget(d, d.timeline.clips[0])?.axes ?? null;
+		};
+
+		it("offers a portrait camera the vertical axis, and not the horizontal one, in a wider frame", () => {
+			for (const aspectRatio of ["16:9", "1:1", "4:3"]) {
+				expect(axesOf({ width: 1080, height: 1920 }, aspectRatio)).toEqual({
+					horizontal: false,
+					vertical: true,
+				});
+			}
+		});
+
+		it("keeps a landscape camera in a vertical frame on the horizontal axis only", () => {
+			expect(axesOf({ width: 1920, height: 1080 }, "9:16")).toEqual({
+				horizontal: true,
+				vertical: false,
+			});
+			expect(axesOf({ width: 1920, height: 1080 }, "1:1")).toEqual({
+				horizontal: true,
+				vertical: false,
+			});
+		});
+
+		it("offers nothing where the camera is the frame's own shape, to the same 1% either way", () => {
+			expect(axesOf({ width: 1080, height: 1920 }, "9:16")).toBeNull();
+			expect(axesOf({ width: 1920, height: 1080 }, "16:9")).toBeNull();
+			// 1.005 times the frame is inside the margin on both sides of it.
+			expect(axesOf({ width: 1920 * 1.005, height: 1080 }, "16:9")).toBeNull();
+			expect(axesOf({ width: 1920 / 1.005, height: 1080 }, "16:9")).toBeNull();
+			expect(axesOf({ width: 1920 * 1.02, height: 1080 }, "16:9")?.horizontal).toBe(true);
+			// The vertical axis has the same margin, for a portrait camera against a portrait frame.
+			expect(axesOf({ width: 1080 / 1.005, height: 1920 }, "9:16")).toBeNull();
+			expect(axesOf({ width: 1080 / 1.02, height: 1920 }, "9:16")?.vertical).toBe(true);
+		});
+
+		// Only a portrait camera gets the vertical axis. A landscape camera narrower than the frame
+		// (a 4:3 webcam in 16:9, a 16:9 camera a hair narrower) is cut from above and below too, but
+		// it never had a Frame position control there before portrait cameras, and does not now.
+		it("offers no vertical axis to a landscape 4:3 camera in a 16:9 frame", () => {
+			expect(axesOf({ width: 1280, height: 960 }, "16:9")).toBeNull();
+			expect(axesOf({ width: 1920 / 1.02, height: 1080 }, "16:9")).toBeNull();
+		});
+
+		// Auto shapes the frame around the recording, so no format is ever picked for it: a
+		// landscape camera narrower than that frame (a 4:3 one, or a 16:9 one by an ultrawide
+		// screen) gets nothing there either.
+		it("offers a landscape camera no vertical axis in Auto format either", () => {
+			for (const editor of [{ aspectRatio: "auto" }, {}]) {
+				const d = doc([screenTake("s1", { width: 1280, height: 960 })], [clip("c1", "s1")], editor);
+				expect(framePositionTarget(d, d.timeline.clips[0])).toBeNull();
+			}
+			// A 16:9 camera (the layout's 1280x720 when its size is not stored) beside an ultrawide
+			// screen, whose frame Auto makes ultrawide.
+			const ultrawide: AxcutAsset = {
+				...screenTake("s1"),
+				video: { width: 3440, height: 1440 } as AxcutAsset["video"],
+			};
+			const wide = doc([ultrawide], [clip("c1", "s1")], { aspectRatio: "auto" });
+			expect(framePositionTarget(wide, wide.timeline.clips[0])).toBeNull();
+			// A portrait camera keeps it there.
+			const portrait = doc([screenTake("s1", { width: 1080, height: 1920 })], [clip("c1", "s1")], {
+				aspectRatio: "auto",
+			});
+			expect(framePositionTarget(portrait, portrait.timeline.clips[0])?.axes).toEqual({
+				horizontal: false,
+				vertical: true,
+			});
+		});
+
+		it("places the vertical cut with the pan's own y, and leaves x where it was", () => {
+			const d = doc([screenTake("s1", { width: 1080, height: 1920 })], [clip("c1", "s1")], {
+				aspectRatio: "16:9",
+				webcamCoverPan: { x: 0.5, y: 0.5 },
+			});
+			const target = framePositionTarget(d, d.timeline.clips[0]);
+			if (!target) throw new Error("no target");
+			expect(target).toMatchObject({ kind: "camera", key: "webcamCoverPan", mirrored: false });
+			const settings = getEditorSettings(d);
+			expect(framePositionAt(target, "y", 0.2, { x: 0.5, y: 0.5 })).toEqual({ x: 0.5, y: 0.2 });
+			expect(framePositionShare(target, "y", { x: 0.5, y: 0.2 })).toBe(0.2);
+			expect(framePositionPatch(target, settings, { x: 0.5, y: 0.2 })).toEqual({
+				webcamCoverPan: { x: 0.5, y: 0.2 },
+			});
+		});
+
+		it("does not turn up and down over when the camera is mirrored", () => {
+			const d = doc([screenTake("s1", { width: 1080, height: 1920 })], [clip("c1", "s1")], {
+				aspectRatio: "16:9",
+				webcamMirrored: true,
+			});
+			const target = framePositionTarget(d, d.timeline.clips[0]);
+			if (!target) throw new Error("no target");
+			expect(target.mirrored).toBe(true);
+			expect(framePositionAt(target, "y", 0.2, { x: 0.5, y: 0.5 }).y).toBeCloseTo(0.2, 6);
+		});
+
+		it("still leaves a zoomed crop to its own framing", () => {
+			const d = doc([screenTake("s1", { width: 1080, height: 1920 })], [clip("c1", "s1")], {
+				aspectRatio: "16:9",
+				webcamCropRegion: { x: 0.25, y: 0.25, width: 0.5, height: 0.5 },
+			});
+			expect(framePositionTarget(d, d.timeline.clips[0])).toBeNull();
+		});
+	});
+
 	it("reads the crop of the clip it is asked about", () => {
 		const zoomed = { webcamCropRegion: { x: 0, y: 0, width: 0.5, height: 0.5 } };
 		const d = doc([screenTake()], [clip("c1", "s1"), clip("c2", "s1", 5, zoomed)], {

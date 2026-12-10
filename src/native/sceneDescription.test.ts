@@ -8,12 +8,28 @@
 import { describe, expect, it, vi } from "vitest";
 import {
 	type CursorTelemetryPoint,
+	DEFAULT_BLUR_DATA,
 	DEFAULT_CROP_REGION,
+	DEFAULT_FIGURE_DATA,
+	DEFAULT_PIP_DATA,
 	getZoomScale,
 	ZOOM_DEPTH_SCALES,
 } from "@/components/video-editor/types";
+import {
+	emphasisDocument,
+	entry as emphasisEntry,
+} from "@/lib/ai-edition/captions/emphasis/emphasisDocument.testutil";
+import {
+	graphic,
+	graphicsDocument,
+} from "@/lib/ai-edition/captions/graphics/graphicsDocument.testutil";
+import { captionStylePatch } from "@/lib/ai-edition/captions/settings";
 import { prepareClickSound } from "@/lib/ai-edition/clickSound";
 import { splitZoomsIntoCameraLane } from "@/lib/ai-edition/document/cameraZooms";
+import { builtInLook } from "@/lib/ai-edition/looks/catalog";
+import { fixtureDocument } from "@/lib/ai-edition/looks/lookDocument.testutil";
+import type { Look } from "@/lib/ai-edition/looks/model";
+import { withLook, withLookEmphasis } from "@/lib/ai-edition/looks/project";
 import type {
 	AxcutAsset,
 	AxcutClip,
@@ -27,6 +43,7 @@ import { getFocusBoundsForScale } from "@/lib/zoomMath/focusUtils";
 import { nativeBridgeClient } from "./client";
 import {
 	annotationFootageRect,
+	buildNativeClipList,
 	buildSceneDescription,
 	wallpaperAcceptsMotion,
 	zoomScaleLimit,
@@ -2007,6 +2024,160 @@ describe("buildSceneDescription.settings mapping", () => {
 	});
 });
 
+// --- the default camera mask of a portrait camera ---------------------------
+
+describe("buildSceneDescription: a portrait camera in picture-in-picture", () => {
+	const PORTRAIT = { width: 1080, height: 1920 };
+	const LANDSCAPE = { width: 1920, height: 1080 };
+
+	/** A screen take with its camera beside it, of the given picture, and the project's look. */
+	function docWith(
+		camera: { width: number; height: number },
+		legacyEditor: Record<string, unknown> | null,
+		look?: Record<string, unknown>,
+	) {
+		const asset = makeAsset({
+			id: "a",
+			originalPath: "/a.mp4",
+			video: { codec: "h264", width: 1920, height: 1080, fps: 30 },
+			cameraTrack: {
+				sourcePath: "/cam.mov",
+				startMs: 0,
+				offsetMs: 0,
+				visible: true,
+				width: camera.width,
+				height: camera.height,
+			},
+		});
+		return makeDoc({
+			assets: [asset],
+			clips: [
+				makeClip({
+					id: "c1",
+					assetId: "a",
+					sourceStartSec: 0,
+					sourceEndSec: 10,
+					timelineStartSec: 0,
+					timelineEndSec: 10,
+					...(look ? { look } : {}),
+				}),
+			],
+			legacyEditor,
+		});
+	}
+
+	/** The camera box's width over its height, in output pixels. */
+	function boxAspect(scene: ReturnType<typeof buildSceneDescription>) {
+		const r = scene.layout.webcamRect;
+		if (!r) throw new Error("no camera box");
+		return (r.width * scene.output.width) / (r.height * scene.output.height);
+	}
+
+	const PORTRAIT_ASPECT = 1080 / 1920;
+
+	it("keeps its own shape while the project never stored a mask", () => {
+		// No `webcamMaskShape` at all: the factory square, which is no one's choice.
+		for (const legacyEditor of [null, {}, { webcamLayoutPreset: "picture-in-picture" }]) {
+			const scene = buildSceneDescription(docWith(PORTRAIT, legacyEditor));
+			expect(boxAspect(scene)).toBeCloseTo(PORTRAIT_ASPECT, 2);
+			expect(scene.layout.webcamShape).toBe("rectangle");
+		}
+	});
+
+	it("takes the rounding of a camera's own shape, not the square's", () => {
+		const scene = buildSceneDescription(docWith(PORTRAIT, null));
+		// Half the short side at roundness 1: the rectangle's 0.4 is 0.2, the square's 0.7 is 0.35.
+		expect(scene.layout.webcamRadiusFrac).toBeCloseTo(0.2, 1);
+	});
+
+	it.each([
+		["square", { webcamMaskShape: "square" }],
+		["circle", { webcamMaskShape: "circle" }],
+		["square with its roundness tuned", { webcamMaskShape: "square", webcamRoundness: 1 }],
+	])("still crops to the %s the user picked", (_name, legacyEditor) => {
+		const scene = buildSceneDescription(docWith(PORTRAIT, legacyEditor));
+		expect(boxAspect(scene)).toBeCloseTo(1, 2);
+		expect(scene.layout.webcamShape).toBe("square");
+	});
+
+	it("counts a roundness tuned on its own as a choice of the look", () => {
+		const scene = buildSceneDescription(docWith(PORTRAIT, { webcamRoundness: 1 }));
+		expect(boxAspect(scene)).toBeCloseTo(1, 2);
+		expect(scene.layout.webcamRadiusFrac).toBeCloseTo(0.5, 2);
+	});
+
+	it("keeps a rectangle the user picked a rectangle", () => {
+		const scene = buildSceneDescription(docWith(PORTRAIT, { webcamMaskShape: "rectangle" }));
+		expect(boxAspect(scene)).toBeCloseTo(PORTRAIT_ASPECT, 2);
+	});
+
+	it("follows the clip's own choice over a project that never stored one", () => {
+		const scene = buildSceneDescription(
+			docWith(PORTRAIT, null, { webcamMaskShape: "square", webcamRoundness: 0.7 }),
+		);
+		const own = scene.layout.layoutByClip?.[0]?.webcamRect;
+		if (!own) throw new Error("no camera box on the clip");
+		expect((own.width * scene.output.width) / (own.height * scene.output.height)).toBeCloseTo(1, 2);
+	});
+
+	it("leaves a landscape camera, and one whose size is unknown, in the square", () => {
+		expect(boxAspect(buildSceneDescription(docWith(LANDSCAPE, null)))).toBeCloseTo(1, 2);
+		expect(boxAspect(buildSceneDescription(docWithCamera({})))).toBeCloseTo(1, 2);
+		expect(buildSceneDescription(docWith(LANDSCAPE, null)).layout.webcamShape).toBe("square");
+	});
+
+	// A legacy camera crop can be non-uniform: 0.3 of a 1920x1080 camera's width by all of its
+	// height is a 576x1080 box, taller than wide. Portrait is the camera's own picture, uncropped:
+	// such a landscape camera keeps beta's square, and so does the mask it is drawn with.
+	it("judges portrait on the camera's own picture, not on a legacy crop of it", () => {
+		const crop = { x: 0.35, y: 0, width: 0.3, height: 1 };
+		const landscape = buildSceneDescription(docWith(LANDSCAPE, { webcamCropRegion: crop }));
+		expect(landscape.layout.webcamShape).toBe("square");
+		expect(boxAspect(landscape)).toBeCloseTo(1, 2);
+		const viaLook = buildSceneDescription(docWith(LANDSCAPE, null, { webcamCropRegion: crop }));
+		const own = viaLook.layout.layoutByClip?.[0]?.webcamRect;
+		if (!own) throw new Error("no camera box on the clip");
+		expect((own.width * viaLook.output.width) / (own.height * viaLook.output.height)).toBeCloseTo(
+			1,
+			2,
+		);
+		// A portrait camera cropped to a landscape box still keeps its own shape.
+		const wide = { x: 0, y: 0.35, width: 1, height: 0.3 };
+		expect(
+			buildSceneDescription(docWith(PORTRAIT, { webcamCropRegion: wide })).layout.webcamShape,
+		).toBe("rectangle");
+	});
+
+	it("is a picture-in-picture default only: a free layout's box stays the square", () => {
+		const scene = buildSceneDescription(docWith(PORTRAIT, { webcamLayoutPreset: "free-layout" }));
+		expect(scene.layout.webcamShape).toBe("square");
+	});
+
+	/** A document with a camera on its only clip, so the layout resolves a webcam box. */
+	function docWithCamera(legacyEditor: Record<string, unknown>) {
+		return makeDoc({
+			assets: [
+				makeAsset({
+					id: "a",
+					originalPath: "/a.mp4",
+					cameraTrack: { sourcePath: "/cam.mp4", startMs: 0, offsetMs: 0, visible: true },
+				}),
+			],
+			clips: [
+				makeClip({
+					id: "c1",
+					assetId: "a",
+					sourceStartSec: 0,
+					sourceEndSec: 10,
+					timelineStartSec: 0,
+					timelineEndSec: 10,
+				}),
+			],
+			legacyEditor,
+		});
+	}
+});
+
 // --- output dims -----------------------------------------------------------
 
 describe("buildSceneDescription.output", () => {
@@ -2932,6 +3103,649 @@ describe("buildSceneDescription.captions", () => {
 	});
 });
 
+// What the compositor is handed for a project that never chose a look, pinned as file snapshots
+// (written by the first run, compared on every run after it; see `legacyRender.test.ts`, which
+// pins the text regions one step earlier). Part 2 of the captions redesign adds looks; a project
+// without one must keep sending exactly this. A snapshot that changes means an old project changed.
+describe("buildSceneDescription.captions of a project with no look", () => {
+	const SPOKEN = ["So", "today", "we", "record", "the", "screen."];
+
+	/** One 9:16 project, one clip, six words 0.4 s apart; `captions` is the stored blob. */
+	function legacyDoc(
+		captions: Record<string, unknown>,
+		extraBlob: Record<string, unknown> = {},
+	): AxcutDocument {
+		const doc = makeDoc({
+			assets: [makeAsset({ id: "a1", originalPath: "/tmp/a1.mp4", durationSec: 30 })],
+			clips: [
+				makeClip({
+					id: "c1",
+					assetId: "a1",
+					sourceStartSec: 0,
+					sourceEndSec: 30,
+					timelineStartSec: 0,
+					timelineEndSec: 30,
+				}),
+			],
+			legacyEditor: { aspectRatio: "9:16", captions, ...extraBlob },
+		});
+		return {
+			...doc,
+			transcripts: [
+				{
+					assetId: "a1",
+					language: "en",
+					segments: [
+						{
+							id: "seg_1",
+							kind: "speech" as const,
+							startSec: 0,
+							endSec: SPOKEN.length * 0.4,
+							text: SPOKEN.join(" "),
+							wordIds: SPOKEN.map((_, i) => `w${i + 1}`),
+						},
+					],
+					words: SPOKEN.map((text, i) => ({
+						id: `w${i + 1}`,
+						segmentId: "seg_1",
+						startSec: i * 0.4,
+						endSec: (i + 1) * 0.4,
+						text,
+					})),
+				},
+			],
+		} as AxcutDocument;
+	}
+
+	const TRANSLATION = {
+		captionTranslations: {
+			fr: { label: "Français", byAsset: { a1: { "u:seg_1": "bonjour à tous" } } },
+		},
+	};
+
+	async function expectSnapshot(value: unknown, name: string) {
+		await expect(JSON.stringify(value, null, "\t")).toMatchFileSnapshot(
+			`./__snapshots__/${name}.json`,
+		);
+	}
+
+	it("sends the TikTok style as it always has", async () => {
+		const scene = buildSceneDescription(
+			legacyDoc({ enabled: true, lineRules: "legacy", ...captionStylePatch("tiktok", 9 / 16) }),
+		);
+		expect(scene.annotations.length).toBeGreaterThan(0);
+		await expectSnapshot(scene.annotations, "scene-legacy-tiktok");
+	});
+
+	it("sends a stored translation in place of the words said", async () => {
+		// Written straight into the blob, as an old project's file has it: the app writes none any more.
+		const scene = buildSceneDescription(
+			legacyDoc({ enabled: true, lineRules: "legacy", language: "fr" }, TRANSLATION),
+		);
+		expect(scene.annotations[0].text?.content).toContain("bonjour");
+		await expectSnapshot(scene.annotations, "scene-legacy-translated");
+	});
+
+	it("a font that does not ship is drawn in Inter by an old project", () => {
+		const scene = buildSceneDescription(
+			legacyDoc({ enabled: true, fontFamily: "CF Asty Std Black" }),
+		);
+		expect(scene.annotations[0].text?.fontFamily).toBe("Inter");
+		// An old project's payload keeps exactly the keys it has: no fallback is asked for.
+		expect(scene.annotations[0].text).not.toHaveProperty("fontFallback");
+	});
+});
+
+// A project with a look: its font is drawn as the look names it, and the compositor is told which
+// shipped family to draw when that font is not installed on the Mac.
+describe("buildSceneDescription.captions of a project with a look", () => {
+	const lookOf = (id: string): Look => {
+		const look = builtInLook(id);
+		if (!look) throw new Error(`no built-in look ${id}`);
+		return look;
+	};
+
+	/** One clip, six words 0.4 s apart, 9:16 by default; the captions shown, the look laid on. */
+	function lookedDoc(look: Look, aspectRatio = "9:16"): AxcutDocument {
+		return withLook(fixtureDocument({ aspectRatio, captions: { enabled: true } }), look);
+	}
+
+	it("sends a Mac font as the look names it, with the shipped family to draw in its place", () => {
+		const mac = lookOf("filmareto");
+		mac.subtitle.fontFamily = "CF Asty Std Black";
+		const { annotations } = buildSceneDescription(lookedDoc(mac));
+		expect(annotations.length).toBeGreaterThan(0);
+		for (const annotation of annotations) {
+			expect(annotation.text?.fontFamily).toBe("CF Asty Std Black");
+			expect(annotation.text?.fontFallback).toBe("Geologica Black");
+		}
+	});
+
+	it("sends a font that ships, with its fallback", () => {
+		const { annotations } = buildSceneDescription(lookedDoc(lookOf("editorial")));
+		expect(annotations[0].text?.fontFamily).toBe("Inter");
+		expect(annotations[0].text?.fontFallback).toBe("Geologica Black");
+	});
+
+	it("never asks the compositor for a fallback that does not ship", () => {
+		const typo = lookOf("filmareto");
+		typo.subtitle.fontFamily = "CF Asty Std Black";
+		typo.subtitle.fontFallback = "Helvetica";
+		const { annotations } = buildSceneDescription(lookedDoc(typo));
+		expect(annotations[0].text?.fontFamily).toBe("CF Asty Std Black");
+		expect(annotations[0].text?.fontFallback).toBe("Inter");
+	});
+
+	it("draws in the look's column: 66.67% wide at 9:16, 68% at 16:9", () => {
+		const portrait = buildSceneDescription(lookedDoc(lookOf("filmareto"))).annotations[0];
+		expect(portrait.w).toBeCloseTo(0.6667, 4);
+		expect(portrait.x).toBeCloseTo(0.16665, 4);
+		const landscape = buildSceneDescription(lookedDoc(lookOf("filmareto"), "16:9")).annotations[0];
+		expect(landscape.w).toBeCloseTo(0.68, 4);
+		expect(landscape.x).toBeCloseTo(0.16, 4);
+	});
+
+	it("sends a font family as it is only for a text that asks for a fallback", () => {
+		const annotation = (id: string, extra: Record<string, unknown>) => ({
+			id,
+			startMs: 0,
+			endMs: 1000,
+			type: "text" as const,
+			content: "Hello",
+			position: { x: 10, y: 10 },
+			size: { width: 40, height: 10 },
+			style: {
+				color: "#ffffff",
+				backgroundColor: "transparent",
+				fontSize: 32,
+				fontFamily: "CF Asty Std Black",
+				fontWeight: "bold" as const,
+				fontStyle: "normal" as const,
+				textDecoration: "none" as const,
+				textAlign: "center" as const,
+			},
+			zIndex: 0,
+			...extra,
+		});
+		const doc = makeDoc({
+			assets: [makeAsset({ id: "a1", originalPath: "/tmp/a1.mp4", durationSec: 30 })],
+			clips: [
+				makeClip({
+					id: "c1",
+					assetId: "a1",
+					sourceStartSec: 0,
+					sourceEndSec: 30,
+					timelineStartSec: 0,
+					timelineEndSec: 30,
+				}),
+			],
+			annotations: [
+				annotation("plain", {}),
+				annotation("asked", { fontFallback: "Geologica Black" }),
+			] as AxcutDocument["annotations"],
+		});
+		const { annotations } = buildSceneDescription(doc);
+		const text = (id: string) => annotations.find((a) => a.id === id)?.text;
+		// Every other text still draws in a family that ships.
+		expect(text("plain")?.fontFamily).toBe("Inter");
+		expect(text("plain")).not.toHaveProperty("fontFallback");
+		expect(text("asked")?.fontFamily).toBe("CF Asty Std Black");
+		expect(text("asked")?.fontFallback).toBe("Geologica Black");
+	});
+
+	// The subtitle's own entrance and exit: the compositor's `fade`, with the look's lengths.
+	describe("the subtitle's entrance and exit", () => {
+		/** A text region as a caption of an eased look carries it, or as any other text does. */
+		const annotation = (
+			id: string,
+			style: Record<string, unknown>,
+			extra: Record<string, unknown>,
+		) => ({
+			id,
+			startMs: 0,
+			endMs: 1000,
+			type: "text" as const,
+			content: "Hello",
+			position: { x: 10, y: 10 },
+			size: { width: 40, height: 10 },
+			style: {
+				color: "#ffffff",
+				backgroundColor: "transparent",
+				fontSize: 32,
+				fontFamily: "Inter",
+				fontWeight: "bold" as const,
+				fontStyle: "normal" as const,
+				textDecoration: "none" as const,
+				textAlign: "center" as const,
+				...style,
+			},
+			zIndex: 0,
+			...extra,
+		});
+
+		function textsOf(regions: unknown[]) {
+			const doc = makeDoc({
+				assets: [makeAsset({ id: "a1", originalPath: "/tmp/a1.mp4", durationSec: 30 })],
+				clips: [
+					makeClip({
+						id: "c1",
+						assetId: "a1",
+						sourceStartSec: 0,
+						sourceEndSec: 30,
+						timelineStartSec: 0,
+						timelineEndSec: 30,
+					}),
+				],
+				annotations: regions as AxcutDocument["annotations"],
+			});
+			const { annotations } = buildSceneDescription(doc);
+			return (id: string) => annotations.find((a) => a.id === id)?.text;
+		}
+
+		it("sends fade with the entrance and the exit a caption region carries", () => {
+			const text = textsOf([
+				annotation("eased", { textAnimation: "fade" }, { animationMs: 266.7, animationOutMs: 200 }),
+			])("eased");
+			expect(text?.animation).toBe("fade");
+			expect(text?.animationMs).toBe(266.7);
+			expect(text?.animationOutMs).toBe(200);
+		});
+
+		it("sends a zero length as a zero: the compositor reads a missing one as 700 or 300 ms", () => {
+			const text = textsOf([
+				annotation("no-exit", { textAnimation: "fade" }, { animationMs: 266.7, animationOutMs: 0 }),
+				annotation(
+					"no-entrance",
+					{ textAnimation: "fade" },
+					{ animationMs: 0, animationOutMs: 200 },
+				),
+			]);
+			expect(text("no-exit")).toHaveProperty("animationOutMs", 0);
+			expect(text("no-exit")?.animationMs).toBe(266.7);
+			expect(text("no-entrance")).toHaveProperty("animationMs", 0);
+			expect(text("no-entrance")?.animationOutMs).toBe(200);
+		});
+
+		it("sends neither length for a region that carries none, a fade of an annotation included", () => {
+			const text = textsOf([
+				annotation("plain", {}, {}),
+				annotation("faded", { textAnimation: "fade" }, {}),
+			]);
+			expect(text("plain")?.animation).toBeNull();
+			expect(text("plain")).not.toHaveProperty("animationMs");
+			expect(text("plain")).not.toHaveProperty("animationOutMs");
+			expect(text("faded")?.animation).toBe("fade");
+			expect(text("faded")).not.toHaveProperty("animationMs");
+			expect(text("faded")).not.toHaveProperty("animationOutMs");
+		});
+
+		it("sends an eased look's lines soft, and only the last one out", () => {
+			const { annotations } = buildSceneDescription(lookedDoc(lookOf("filmareto")));
+			expect(annotations).toHaveLength(2);
+			expect(annotations.map((a) => a.text?.animation)).toEqual(["fade", "fade"]);
+			expect(annotations.map((a) => a.text?.animationMs)).toEqual([266.7, 266.7]);
+			expect(annotations.map((a) => a.text?.animationOutMs)).toEqual([0, 200]);
+		});
+
+		it("sends a cut look's lines with no animation and no length", () => {
+			const { annotations } = buildSceneDescription(lookedDoc(lookOf("tutorial")));
+			expect(annotations.length).toBeGreaterThan(0);
+			for (const annotation of annotations) {
+				expect(annotation.text?.animation).toBe("none");
+				expect(annotation.text).not.toHaveProperty("animationMs");
+				expect(annotation.text).not.toHaveProperty("animationOutMs");
+			}
+		});
+	});
+
+	// A line that a clip seam (or a trim) cuts is one line on the screen, so it comes in once, on its
+	// first piece, and goes out once, on its last.
+	describe("a caption cut by a clip seam", () => {
+		/** The fixture's one clip (source 0 to 10 s) cut into clips at these seconds. */
+		function splitAt(doc: AxcutDocument, ...seams: number[]): AxcutDocument {
+			const [clip] = doc.timeline.clips;
+			const edges = [0, ...seams, 10];
+			return {
+				...doc,
+				timeline: {
+					...doc.timeline,
+					clips: edges.slice(0, -1).map((start, i) => ({
+						...clip,
+						id: `clip_${i}`,
+						sourceStartSec: start,
+						sourceEndSec: edges[i + 1],
+						timelineStartSec: start,
+						timelineEndSec: edges[i + 1],
+					})),
+				},
+			};
+		}
+
+		/** What each caption piece does as it arrives and leaves, in the order they play. */
+		const motionsOf = (doc: AxcutDocument) =>
+			buildSceneDescription(doc)
+				.annotations.slice()
+				.sort((a, b) => a.startSec - b.startSec)
+				.map((a) => ({
+					from: a.startSec,
+					to: a.endSec,
+					animation: a.text?.animation,
+					animationMs: a.text?.animationMs,
+					animationOutMs: a.text?.animationOutMs,
+				}));
+
+		/** A piece with neither an entrance nor an exit: nothing to animate, so nothing is sent. */
+		const still = (from: number, to: number) => ({
+			from,
+			to,
+			animation: "none",
+			animationMs: undefined,
+			animationOutMs: undefined,
+		});
+		const fade = (from: number, to: number, animationMs: number, animationOutMs: number) => ({
+			from,
+			to,
+			animation: "fade",
+			animationMs,
+			animationOutMs,
+		});
+
+		// The fixture's lines: "So today we" (0 to 1.2 s) and "record the screen." (1.2 to 3.4 s, the
+		// end mark's hold included), one after the other with no silence between them.
+		it("comes in on the first piece only, and does not fade in again after the seam", () => {
+			const motions = motionsOf(splitAt(lookedDoc(lookOf("filmareto")), 1));
+			expect(motions).toEqual([
+				fade(0, 1, 266.7, 0),
+				// The rest of the same line: whole at the seam, so no entrance of its own, and no
+				// exit either, because the next line follows at once.
+				still(1, 1.2),
+				fade(1.2, 3.4, 266.7, 200),
+			]);
+		});
+
+		it("goes out on the last piece only, where the line leaves into silence", () => {
+			const motions = motionsOf(splitAt(lookedDoc(lookOf("filmareto")), 2));
+			expect(motions).toEqual([
+				fade(0, 1.2, 266.7, 0),
+				// The line's first piece: it is not leaving at the seam, the line goes on.
+				fade(1.2, 2, 266.7, 0),
+				fade(2, 3.4, 0, 200),
+			]);
+		});
+
+		it("gives a piece between two seams neither an entrance nor an exit", () => {
+			const motions = motionsOf(splitAt(lookedDoc(lookOf("filmareto")), 1.5, 2));
+			expect(motions.filter((m) => m.from >= 1.2)).toEqual([
+				fade(1.2, 1.5, 266.7, 0),
+				still(1.5, 2),
+				fade(2, 3.4, 0, 200),
+			]);
+		});
+
+		it("leaves a line that crosses no seam as it was", () => {
+			const whole = motionsOf(lookedDoc(lookOf("filmareto")));
+			expect(motionsOf(splitAt(lookedDoc(lookOf("filmareto")), 5))).toEqual(whole);
+			expect(whole).toEqual([fade(0, 1.2, 266.7, 0), fade(1.2, 3.4, 266.7, 200)]);
+		});
+
+		it("keeps two different lines that follow each other as two entrances", () => {
+			// The seam at 1.2 s is the boundary between the two lines, not the middle of one.
+			const look = lookOf("tutorial");
+			look.motion.subtitle = "ease";
+			const whole = motionsOf(lookedDoc(look));
+			expect(whole.filter((m) => (m.animationMs ?? 0) > 0).map((m) => m.from)).toEqual([0, 1.2]);
+			expect(motionsOf(splitAt(lookedDoc(look), 5))).toEqual(whole);
+		});
+
+		it("does not give a word-by-word line a second entrance after the seam", () => {
+			// Tutorial follows each word said; with `ease` a line comes in on its first word. The seam at
+			// 1.0 s cuts "So today we" in two (the word "we" runs 0.8 to 1.2 s): the second piece is
+			// the same line, so only the next line, at 1.2 s, comes in after the first.
+			const look = lookOf("tutorial");
+			look.motion.subtitle = "ease";
+			const motions = motionsOf(splitAt(lookedDoc(look), 1));
+			expect(motions.filter((m) => (m.animationMs ?? 0) > 0).map((m) => m.from)).toEqual([0, 1.2]);
+			expect(motions.filter((m) => m.from >= 1 && m.to <= 1.2)).toEqual([still(1, 1.2)]);
+		});
+
+		/** The same document with 1.5 to 1.8 s of the footage trimmed, or the span given. */
+		const trimmed = (doc: AxcutDocument, startSec = 1.5, endSec = 1.8): AxcutDocument => ({
+			...doc,
+			timeline: {
+				...doc.timeline,
+				trimRanges: [
+					{ id: "t1", assetId: "asset_1", startSec, endSec, reason: "", origin: "user" },
+				],
+			},
+		});
+
+		it("treats a trim in the middle of a line like a seam: one entrance, one exit", () => {
+			// The line "record the screen" runs across the cut: the projection makes two pieces of it.
+			const motions = motionsOf(trimmed(lookedDoc(lookOf("filmareto"))));
+			expect(motions).toEqual([
+				fade(0, 1.2, 266.7, 0),
+				fade(1.2, 1.5, 266.7, 0),
+				fade(1.8, 3.4, 0, 200),
+			]);
+		});
+
+		it("keeps the entrance of a line whose beginning a trim removed", () => {
+			// Nothing of "record the screen" is on the screen before 1.5 s, so its first piece is the
+			// one that comes in, even though the projection says it starts after the line did.
+			const motions = motionsOf(trimmed(lookedDoc(lookOf("filmareto")), 1, 1.5));
+			expect(motions).toEqual([fade(0, 1, 266.7, 0), fade(1.5, 3.4, 266.7, 200)]);
+		});
+
+		it("keeps the exit of a line whose end a trim removed", () => {
+			const motions = motionsOf(trimmed(lookedDoc(lookOf("filmareto")), 2.5, 4));
+			expect(motions).toEqual([fade(0, 1.2, 266.7, 0), fade(1.2, 2.5, 266.7, 200)]);
+		});
+
+		it("keeps the old output for a project with no look", () => {
+			const doc = fixtureDocument({ captions: { enabled: true, lineRules: "legacy", pop: true } });
+			const whole = motionsOf(doc);
+			const seamed = motionsOf(splitAt(doc, 1));
+			expect(seamed.length).toBe(whole.length + 1);
+			// The old project replays its pop at the seam, as it always did, and sends no length.
+			for (const m of [...whole, ...seamed]) {
+				expect(m.animation).toBe("word-pop");
+				expect(m.animationMs).toBeUndefined();
+				expect(m.animationOutMs).toBeUndefined();
+			}
+		});
+
+		it("keeps the old output for a project with no look across a trim", () => {
+			const doc = fixtureDocument({ captions: { enabled: true, lineRules: "legacy", pop: true } });
+			const whole = motionsOf(doc);
+			const trimmedMotions = motionsOf(trimmed(doc));
+			expect(trimmedMotions.length).toBe(whole.length + 1);
+			for (const m of trimmedMotions) {
+				expect(m.animation).toBe("word-pop");
+				expect(m.animationMs).toBeUndefined();
+				expect(m.animationOutMs).toBeUndefined();
+			}
+		});
+
+		it("keeps a cut look cut across a trim as well", () => {
+			const motions = motionsOf(trimmed(lookedDoc(lookOf("tutorial"))));
+			expect(motions.length).toBeGreaterThan(0);
+			for (const m of motions) {
+				expect(m.animation).toBe("none");
+				expect(m.animationMs).toBeUndefined();
+				expect(m.animationOutMs).toBeUndefined();
+			}
+		});
+
+		it("keeps a cut look cut", () => {
+			const motions = motionsOf(splitAt(lookedDoc(lookOf("tutorial")), 1));
+			expect(motions.length).toBeGreaterThan(0);
+			for (const m of motions) {
+				expect(m.animation).toBe("none");
+				expect(m.animationMs).toBeUndefined();
+				expect(m.animationOutMs).toBeUndefined();
+			}
+		});
+	});
+
+	// What a looked project with no emphasis sends, pinned as file snapshots: part 3 (emphasis)
+	// must not change it. The ids are generated, so each is replaced by its index.
+	describe("buildSceneDescription.captions of a project with a look and no emphasis", () => {
+		for (const id of ["filmareto", "plain", "editorial", "neon", "tutorial"]) {
+			it(`sends the ${id} look as it does today`, async () => {
+				const { annotations } = buildSceneDescription(lookedDoc(lookOf(id)));
+				expect(annotations.length).toBeGreaterThan(0);
+				const pinned = annotations.map((annotation, index) => ({ ...annotation, id: index }));
+				await expect(JSON.stringify(pinned, null, "\t")).toMatchFileSnapshot(
+					`./__snapshots__/scene-look-${id}.json`,
+				);
+			});
+		}
+	});
+});
+
+// --- what a project without part 4 graphics draws -------------------------
+describe("buildSceneDescription.annotations of projects before part 4", () => {
+	const baseStyle = {
+		color: "#ffffff",
+		backgroundColor: "transparent",
+		fontSize: 32,
+		fontFamily: "Inter",
+		fontWeight: "bold" as const,
+		fontStyle: "normal" as const,
+		textDecoration: "none" as const,
+		textAlign: "center" as const,
+	};
+
+	function noLookDoc(annotations: AxcutDocument["annotations"]) {
+		const doc = makeDoc({
+			assets: [makeAsset({ id: "a1", originalPath: "/tmp/a1.mp4", durationSec: 30 })],
+			clips: [
+				makeClip({
+					id: "c1",
+					assetId: "a1",
+					sourceStartSec: 0,
+					sourceEndSec: 30,
+					timelineStartSec: 0,
+					timelineEndSec: 30,
+				}),
+			],
+			annotations,
+		});
+		expect(doc.project.look).toBeUndefined();
+		return doc;
+	}
+
+	const pinById = <T extends object>(annotations: T[]) =>
+		annotations.map((annotation, index) => ({ ...annotation, id: index }));
+
+	it("draws a HyperFrames graphic as one image per frame", async () => {
+		const { annotations } = buildSceneDescription(
+			noLookDoc([
+				{
+					id: "g1",
+					startMs: 1000,
+					endMs: 4000,
+					type: "image",
+					content: "",
+					position: { x: 10, y: 10 },
+					size: { width: 80, height: 30 },
+					style: baseStyle,
+					zIndex: 0,
+					graphicData: {
+						name: "Lower third",
+						fields: [],
+						frames: [
+							{ path: "/tmp/g/frame-0.png", atMs: 0 },
+							{ path: "/tmp/g/frame-1.png", atMs: 500 },
+							{ path: "/tmp/g/frame-2.png", atMs: 2500 },
+						],
+						durationMs: 3000,
+						holdMs: 1000,
+					} as never,
+				},
+			]),
+		);
+		expect(annotations).toHaveLength(3);
+		await expect(JSON.stringify(pinById(annotations), null, "\t")).toMatchFileSnapshot(
+			"./__snapshots__/scene-hyperframes-graphic.json",
+		);
+	});
+
+	it("sends a graphic behind the speaker, and asks for the person mask", () => {
+		const graphic = (behind: boolean) => ({
+			id: "g1",
+			startMs: 1000,
+			endMs: 4000,
+			type: "image" as const,
+			content: "",
+			position: { x: 0, y: 0 },
+			size: { width: 100, height: 100 },
+			style: baseStyle,
+			zIndex: 0,
+			...(behind ? { behind: true } : {}),
+			graphicData: {
+				name: "Card",
+				fields: [],
+				frames: [{ path: "/tmp/g/frame-0.png", atMs: 0 }],
+				durationMs: 3000,
+				holdMs: 1000,
+			} as never,
+		});
+		const behind = buildSceneDescription(noLookDoc([graphic(true)]));
+		expect(behind.annotations[0]).toMatchObject({ behind: true });
+		expect(behind.webcamEffect?.mode).toBe("matte");
+		const front = buildSceneDescription(noLookDoc([graphic(false)]));
+		expect(front.annotations[0]).not.toHaveProperty("behind");
+		expect(front.webcamEffect).toBeUndefined();
+	});
+
+	it("draws a keycap, a PiP, an arrow, a blur and a text with their defaults", async () => {
+		const common = {
+			startMs: 1000,
+			endMs: 3000,
+			position: { x: 20, y: 20 },
+			size: { width: 30, height: 20 },
+			style: baseStyle,
+		};
+		const { annotations } = buildSceneDescription(
+			noLookDoc([
+				{
+					...common,
+					id: "key",
+					type: "image",
+					content: "data:image/png;base64,AAAA",
+					space: "frame",
+					annotationSource: "keycap",
+					annotationGroup: "grp1",
+					zIndex: 0,
+				},
+				{ ...common, id: "pip", type: "pip", content: "", pipData: DEFAULT_PIP_DATA, zIndex: 1 },
+				{
+					...common,
+					id: "arrow",
+					type: "figure",
+					content: "",
+					figureData: DEFAULT_FIGURE_DATA,
+					zIndex: 2,
+				},
+				{
+					...common,
+					id: "blur",
+					type: "blur",
+					content: "",
+					blurData: DEFAULT_BLUR_DATA,
+					zIndex: 3,
+				},
+				{ ...common, id: "text", type: "text", content: "Hello", textContent: "Hello", zIndex: 4 },
+			] as AxcutDocument["annotations"]),
+		);
+		expect(annotations).toHaveLength(5);
+		await expect(JSON.stringify(pinById(annotations), null, "\t")).toMatchFileSnapshot(
+			"./__snapshots__/scene-free-graphics.json",
+		);
+	});
+});
+
 // --- imported audio tracks (issue #350) ------------------------------------
 describe("buildSceneDescription.audioTracks", () => {
 	const audioAsset = makeAsset({
@@ -3383,6 +4197,80 @@ describe("buildSceneDescription.shaderEffects", () => {
 	});
 });
 
+describe("buildSceneDescription clip rotations", () => {
+	const clipOf = (assetId: string, id = "c1") =>
+		makeClip({
+			id,
+			assetId,
+			sourceStartSec: 0,
+			sourceEndSec: 10,
+			timelineStartSec: 0,
+			timelineEndSec: 10,
+		});
+	const camera = { sourcePath: "/cam.mov", startMs: 0, offsetMs: 0, visible: true };
+
+	it("sends the camera file's turn as webcamRotation", () => {
+		const asset = makeAsset({
+			id: "a",
+			originalPath: "/screen.mp4",
+			cameraTrack: { ...camera, width: 1080, height: 1920, rotation: 90 },
+		});
+		const doc = makeDoc({ assets: [asset], clips: [clipOf("a")] });
+		const scene = buildSceneDescription(doc);
+		expect(scene.clips[0].webcamRotation).toBe(90);
+		expect(scene.clips[0]).not.toHaveProperty("screenRotation");
+		expect(buildNativeClipList(doc)[0]).toMatchObject({ webcamRotation: 90 });
+	});
+
+	it("sends a take's own turn as screenRotation: a camera-only take goes through the screen path", () => {
+		const head = makeAsset({
+			id: "h",
+			originalPath: "/recording-3.mov",
+			face: { x: 0.5, y: 0.3 },
+			video: { codec: "hevc", width: 1080, height: 1920, fps: 30, rotation: 270 },
+		});
+		const doc = makeDoc({ assets: [head], clips: [clipOf("h")] });
+		const scene = buildSceneDescription(doc);
+		expect(scene.clips[0].screenRotation).toBe(270);
+		expect(scene.clips[0]).not.toHaveProperty("webcamRotation");
+		expect(buildNativeClipList(doc)[0]).toMatchObject({ screenRotation: 270 });
+	});
+
+	it("leaves both keys out at 0, as every scene written before them", () => {
+		const asset = makeAsset({
+			id: "a",
+			originalPath: "/screen.mp4",
+			cameraTrack: { ...camera, width: 1920, height: 1080 },
+			video: { codec: "h264", width: 2560, height: 1440, fps: 60 },
+		});
+		const doc = makeDoc({ assets: [asset], clips: [clipOf("a")] });
+		for (const clip of [buildSceneDescription(doc).clips[0], buildNativeClipList(doc)[0]]) {
+			expect(clip).not.toHaveProperty("webcamRotation");
+			expect(clip).not.toHaveProperty("screenRotation");
+		}
+		expect(JSON.stringify(buildSceneDescription(doc).clips)).not.toContain("Rotation");
+	});
+
+	it("keeps each clip's own turns when two takes come from two cameras", () => {
+		const a = makeAsset({
+			id: "a",
+			originalPath: "/a.mp4",
+			cameraTrack: { ...camera, rotation: 90 },
+		});
+		const b = makeAsset({
+			id: "b",
+			originalPath: "/b.mp4",
+			cameraTrack: { ...camera, sourcePath: "/cam-b.mov", rotation: 180 },
+		});
+		const clips = [
+			clipOf("a", "c1"),
+			{ ...clipOf("b", "c2"), timelineStartSec: 10, timelineEndSec: 20 },
+		];
+		const scene = buildSceneDescription(makeDoc({ assets: [a, b], clips }));
+		expect(scene.clips.map((c) => c.webcamRotation)).toEqual([90, 180]);
+	});
+});
+
 describe("buildSceneDescription camera zoom lane", () => {
 	const camTrack = { sourcePath: "/cam.mp4", startMs: 0, offsetMs: 0, visible: true };
 	const clipOf = (assetId: string) =>
@@ -3547,5 +4435,222 @@ describe("buildSceneDescription camera zoom lane", () => {
 			}),
 		).zoomRegions;
 		expect(r).toMatchObject({ focusMode: "face", focusX: 0.6, focusY: 0.3 });
+	});
+});
+
+// Emphasis (part 3): the lockups join the captions in the scene, and a Key word in line is a run.
+describe("buildSceneDescription.captions with emphasis", () => {
+	type Doc = ReturnType<typeof emphasisDocument>;
+	const annotationsOf = (doc: Doc) => buildSceneDescription(doc).annotations;
+	const ofEntry = (doc: Doc, id = "emph_1") =>
+		annotationsOf(doc).filter((a) => a.id.startsWith(`emph-asset_1-${id}-`));
+	const BOX = [emphasisEntry("emph_1", "w3", "w4", "box")];
+	const trimmed = (doc: Doc): Doc => trimmedAt(doc, 0.9, 1.0);
+	/** Without the generated ids, so two builds of the same document compare. */
+	const pinned = (doc: Doc) => annotationsOf(doc).map((a, i) => ({ ...a, id: i }));
+
+	/** The same document with a trim through the middle of the lockup (0.9 to 1.0 s). */
+	const trimmedAt = (doc: Doc, startSec: number, endSec: number): Doc => ({
+		...doc,
+		timeline: {
+			...doc.timeline,
+			trimRanges: [
+				{
+					id: "t1",
+					assetId: "asset_1",
+					startSec,
+					endSec,
+					reason: "",
+					origin: "user" as const,
+				},
+			],
+		},
+	});
+
+	it("draws a kept box as lockup regions above every caption, in the look's face, and steps the line aside", () => {
+		const annotations = annotationsOf(emphasisDocument({ entries: BOX }));
+		const big = annotations.find((a) => a.id === "emph-asset_1-emph_1-big-0");
+		expect(big?.text?.fontFamily).toBe("Geologica Black");
+		expect((big?.text as { fx?: object } | undefined)?.fx).toHaveProperty("linePlate");
+		const captionZ = annotations.filter((a) => a.id.startsWith("caption-")).map((a) => a.zIndex);
+		expect(big?.zIndex).toBeGreaterThan(Math.max(...captionZ));
+		expect(annotations.some((a) => a.text?.content === "ΦΤΑΙΕΙ ΤΟ ΠΡΩΤΟ")).toBe(false);
+	});
+
+	it("is Task 1's output when nothing is drawn: a suggestion, no look, or no entry", () => {
+		const plain = pinned(emphasisDocument());
+		const suggested = emphasisDocument({
+			entries: [emphasisEntry("emph_1", "w3", "w4", "box", { suggested: true })],
+		});
+		expect(pinned(suggested)).toEqual(plain);
+		const noLook = pinned(emphasisDocument({ look: null }));
+		expect(pinned(emphasisDocument({ look: null, entries: BOX }))).toEqual(noLook);
+		for (const a of annotationsOf(emphasisDocument({ look: null, entries: BOX }))) {
+			expect(a.text).not.toHaveProperty("blend");
+		}
+	});
+
+	it("sends the difference blend of a kept Invert, and only of that", () => {
+		const doc = withLookEmphasis(
+			emphasisDocument({ entries: [emphasisEntry("emph_1", "w8", "w8", "invert")] }),
+			{ kinds: ["box", "capitals", "invert", "counter"] },
+		);
+		const invert = ofEntry(doc);
+		expect(invert.length).toBeGreaterThan(0);
+		expect(invert.some((a) => a.text?.blend === "difference")).toBe(true);
+		for (const a of annotationsOf(doc).filter((a) => !a.id.startsWith("emph-"))) {
+			expect(a.text).not.toHaveProperty("blend");
+		}
+	});
+
+	it("sends the serif of a Serif word, with its fallback", () => {
+		const doc = emphasisDocument({
+			look: "editorial",
+			entries: [emphasisEntry("emph_1", "w8", "w8", "serif-word")],
+		});
+		const serif = ofEntry(doc).find((a) => a.text?.fontFamily === "Baskerville Bold Italic");
+		expect(serif?.text?.fontFallback).toBe("LT Remark Black Italic");
+	});
+
+	it("sends a Key word in line as a run that carries its fallback", () => {
+		const doc = emphasisDocument({
+			look: "editorial",
+			entries: [emphasisEntry("emph_1", "w8", "w8", "key-word")],
+		});
+		const marked = annotationsOf(doc).find((a) => a.text?.content.includes("αλγόριθμος"));
+		expect((marked?.text as { runs?: object[] } | undefined)?.runs).toEqual([
+			{
+				start: 2,
+				len: 10,
+				color: "#FF7A1A",
+				fontFamily: "Baskerville Bold Italic",
+				sizeMul: 1.18,
+				fontFallback: "LT Remark Black Italic",
+			},
+		]);
+	});
+
+	it("cuts each element at a trim through the lockup: one entrance, one exit", () => {
+		const doc = trimmed(emphasisDocument({ entries: BOX }));
+		// The first piece keeps the region's id; the projection gives the next one a fresh id.
+		const pieces = annotationsOf(doc).filter((a) => a.text?.content === "ΠΡΩΤΟ ΚΑΡΕ");
+		expect(pieces).toHaveLength(2);
+		expect(pieces[0].id).toBe("emph-asset_1-emph_1-big-0");
+		expect(pieces[0].text?.animationOutMs).toBe(0);
+		expect(pieces[0].text?.animationMs).toBeGreaterThan(0);
+		expect(pieces[1].text?.animationMs).toBe(0);
+		expect(pieces[1].text?.animationOutMs).toBeGreaterThan(0);
+	});
+
+	it("gives the steps of a counter one id, and only the last an animation length", () => {
+		const doc = emphasisDocument({ entries: [emphasisEntry("emph_1", "w10", "w11", "counter")] });
+		const steps = annotationsOf(doc).filter((a) => a.id === "emph-asset_1-emph_1-count-0");
+		expect(steps.length).toBeGreaterThan(2);
+		expect(steps.filter((a) => a.text?.animationMs !== undefined)).toEqual([
+			steps[steps.length - 1],
+		]);
+		// A trim through the counter: the projection's own pieces have fresh ids, the steps of the
+		// first keep the shared one.
+		const cut = annotationsOf(trimmedAt(doc, 10.4, 10.5)).filter((a) =>
+			a.text?.content.endsWith("ΠΕΛΑΤΕΣ"),
+		);
+		expect(cut.some((a) => a.id !== "emph-asset_1-emph_1-count-0")).toBe(true);
+		for (const a of cut) {
+			expect(a.id === "emph-asset_1-emph_1-count-0" || a.id.startsWith("ann_")).toBe(true);
+		}
+	});
+});
+
+// Speech graphics (part 4): they join the captions' regions, but not behind the captions switch.
+describe("buildSceneDescription.captions with speech graphics", () => {
+	type Doc = ReturnType<typeof graphicsDocument>;
+	const annotationsOf = (doc: Doc) => buildSceneDescription(doc).annotations;
+	const graphicsOf = (doc: Doc) => annotationsOf(doc).filter((a) => a.id.startsWith("sg-"));
+	const captionText = (doc: Doc) =>
+		annotationsOf(doc)
+			.filter((a) => a.id.startsWith("caption-"))
+			.map((a) => a.text?.content ?? "")
+			.join(" ");
+	const PILL = [graphic("sg_1", "w1", "w3", "pill", { text: "ΚΕΙΜΕΝΟ" })];
+
+	it("draws a Pill as a text annotation with the line plate, at the Pill's place in the frame", () => {
+		const [pill] = graphicsOf(graphicsDocument({ graphics: PILL }));
+		expect(pill.text?.content).toBe("ΚΕΙΜΕΝΟ");
+		expect(pill.space).toBe("frame");
+		expect((pill.text as { fx?: object }).fx).toHaveProperty("linePlate");
+		expect(((pill.y ?? 0) + (pill.h ?? 0) / 2) * 100).toBeCloseTo(71.09, 0);
+	});
+
+	it("keeps the graphics with the captions switched off, and draws no caption", () => {
+		const doc = graphicsDocument({
+			graphics: PILL,
+			extra: (d) => ({
+				...d,
+				legacyEditor: { ...d.legacyEditor, captions: { enabled: false, lineRules: "plugin" } },
+			}),
+		});
+		expect(graphicsOf(doc).length).toBeGreaterThan(0);
+		expect(annotationsOf(doc).some((a) => a.id.startsWith("caption-"))).toBe(false);
+	});
+
+	it("draws no graphic for a project with no look, and changes nothing else", () => {
+		const doc = graphicsDocument({ look: null, graphics: PILL });
+		expect(graphicsOf(doc)).toEqual([]);
+		const strip = (d: Doc) => annotationsOf(d).map(({ id: _id, ...rest }) => rest);
+		expect(strip(doc)).toEqual(strip(graphicsDocument({ look: null })));
+	});
+
+	it("a Title's own words step aside from the cue, a Pill leaves the cue whole", () => {
+		const title = graphicsDocument({
+			graphics: [graphic("sg_1", "w4", "w5", "title", { text: "T" })],
+		});
+		expect(captionText(title)).not.toContain("ΚΑΡΕ");
+		expect(captionText(title)).not.toContain("ΚΑΙ");
+		expect(captionText(title)).toContain("ΟΧΙ");
+		const pill = graphicsDocument({
+			graphics: [graphic("sg_1", "w4", "w5", "pill", { text: "P" })],
+		});
+		expect(captionText(pill)).toContain("ΚΑΡΕ ΚΑΙ");
+	});
+
+	it("cuts a Steps list at a trim: a region id per ruler piece, entrance first, exit last", () => {
+		const doc = graphicsDocument({
+			graphics: [
+				graphic("sg_1", "w1", "w10", "steps", { text: "Steps" }, [
+					{ wordId: "w1", text: "A" },
+					{ wordId: "w3", text: "B" },
+					{ wordId: "w9", text: "C" },
+				]),
+			],
+			extra: (d) => ({
+				...d,
+				timeline: {
+					...d.timeline,
+					trimRanges: [
+						{
+							id: "t1",
+							assetId: "asset_1",
+							startSec: 5,
+							endSec: 8,
+							reason: "",
+							origin: "user" as const,
+						},
+					],
+				},
+			}),
+		});
+		// The projection's own pieces carry fresh `ann_` ids, so the card is every text but a caption.
+		const cards = annotationsOf(doc)
+			.filter((a) => a.kind === "text" && !a.id.startsWith("caption-"))
+			.sort((x, y) => x.startSec - y.startSec);
+		expect(cards.length).toBeGreaterThan(1);
+		// The row that runs across the trim is cut by the projection: its second piece has a fresh id.
+		expect(cards.some((a) => a.startSec >= 8 && a.id.startsWith("ann_"))).toBe(true);
+		const first = cards[0];
+		const last = cards[cards.length - 1];
+		expect(first.text?.animationMs).toBeGreaterThan(0);
+		expect(last.text?.animationOutMs).toBeGreaterThan(0);
+		for (const mid of cards.slice(1, -1)) expect(mid.text?.animationMs ?? 0).toBe(0);
+		for (const mid of cards.slice(0, -1)) expect(mid.text?.animationOutMs ?? 0).toBe(0);
 	});
 });
